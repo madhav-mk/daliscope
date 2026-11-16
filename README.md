@@ -83,6 +83,19 @@ src-tauri/             desktop shell (Tauri 2)
 ui/                    front end (plain HTML/CSS/JS, no build step)
 ```
 
+## Troubleshooting: connected but no traffic
+
+The Bus monitor shows a line check whenever it's connected but no frames have arrived yet:
+
+- **No bus voltage.** The bus needs a supply: the interface's own (Bus power toggle), the luminaire's (many D4i drivers have one), or a separate DALI PSU. If a supply is on and the interface still sees no voltage, the interface isn't wired to the same DALI pair, or the bus is shorted.
+- **A quiet bus is normal.** Drivers only speak when asked. Use *Send test query* or *Scan bus*.
+- **Event reporting off.** The interface refused to enable events. Replug it.
+- **Settings → Log raw interface packets** shows every LUBA packet, for anything else.
+
+- **Events show up as odd commands, or 16-bit frames look byte-swapped.** LUBAP doesn't say what byte order interfaces use when they *report* frames. Daliscope learns it from its own transmissions: once the bus has power it sends two harmless queries (to A63 and D63) and compares the reports with what it sent. The detected format is shown in the line check and the connection details, and each event's raw interface bytes are in the frame inspector.
+
+`DALISCOPE_SIM_NO_PSU=1` starts the simulator with an unpowered bus; `DALISCOPE_SIM_LE=1` makes it report frames little-endian.
+
 ## Notes and limits
 
 - Addressing, scans and parameter access use plain DALI frames, so every

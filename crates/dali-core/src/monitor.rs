@@ -36,6 +36,8 @@ pub struct BusRecord {
     pub detail: String,
     pub error: bool,
     pub frame_id: Option<u8>,
+    /// Raw EVENT MESSAGE payload from the interface (hex), when there is one.
+    pub iface: String,
 }
 
 fn family_str(f: Family) -> &'static str {
@@ -143,7 +145,19 @@ impl Monitor {
             detail: String::new(),
             error: false,
             frame_id: None,
+            iface: String::new(),
         }
+    }
+
+    /// A raw LUBA packet, for the optional interface packet log.
+    pub fn raw(&mut self, outgoing: bool, cmd: u8, data: &[u8]) -> BusRecord {
+        let mut r = self.base(if outgoing { Dir::Tx } else { Dir::Rx }, None);
+        r.family = "luba".into();
+        r.target = if outgoing { "→ iface".into() } else { "← iface".into() };
+        r.raw = format!("{cmd:02X}");
+        r.command = format!("LUBA 0x{cmd:02X} {}{}", crate::luba::cmd_name(cmd), if cmd & 1 == 1 && cmd != 0x31 { " (response)" } else { "" });
+        r.detail = if data.is_empty() { "no data".into() } else { hex(data) };
+        r
     }
 
     pub fn note(&mut self, text: &str) -> BusRecord {
@@ -174,7 +188,7 @@ impl Monitor {
         let now = Instant::now();
         let bus_us = ev.tick.map(|t| self.clock.update(t, now));
         let t_ms = bus_us.map(|u| u as f64 / 1000.0).unwrap_or_else(|| self.start.elapsed().as_secs_f64() * 1000.0);
-        let mut out = Vec::new();
+        let mut out: Vec<BusRecord> = Vec::new();
         let sys = |m: &mut Self, cmd: &str, detail: String, error: bool, family: &str| {
             let mut r = m.base(Dir::Sys, bus_us);
             r.family = family.into();
@@ -279,6 +293,10 @@ impl Monitor {
             MacroSuccess { macro_cmd, data } => out.push(sys(self, &format!("MACRO {} DONE", macro_name(*macro_cmd)), hex(data), false, "macro")),
             Unknown { status, data } => out.push(sys(self, "UNKNOWN EVENT", format!("status 0x{status:02X} {}", hex(data)), false, "status")),
         }
+        let iface = hex(&ev.payload);
+        for r in &mut out {
+            r.iface = iface.clone();
+        }
         out
     }
 }
@@ -329,7 +347,7 @@ mod tests {
     use crate::event::RawEvent;
 
     fn ev(tick: u16, kind: EventKind) -> RawEvent {
-        RawEvent { tick: Some(tick), line: Some(0), kind }
+        RawEvent { tick: Some(tick), line: Some(0), kind, frame: vec![], payload: vec![] }
     }
 
     #[test]

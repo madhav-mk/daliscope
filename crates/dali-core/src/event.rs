@@ -73,6 +73,63 @@ pub struct RawEvent {
     pub tick: Option<u16>,
     pub line: Option<u8>,
     pub kind: EventKind,
+    /// The frame bytes exactly as the interface reported them (Sent / Received).
+    pub frame: Vec<u8>,
+    /// The whole EVENT MESSAGE payload, for diagnostics.
+    pub payload: Vec<u8>,
+}
+
+/// How an interface lays out a DALI frame inside an event message. LUBAP
+/// only defines big-endian for frames we *send*, so the layout of reported
+/// frames is learned from our own transmissions (see [`matching_layouts`]).
+pub mod layout {
+    /// MSB first, frame in the first ceil(bits/8) bytes.
+    pub const BE_LEFT: u8 = 1 << 0;
+    /// MSB first, frame in the last ceil(bits/8) bytes (zero padding in front).
+    pub const BE_RIGHT: u8 = 1 << 1;
+    /// LSB first, frame in the first ceil(bits/8) bytes.
+    pub const LE_LEFT: u8 = 1 << 2;
+    pub const ALL: u8 = BE_LEFT | BE_RIGHT | LE_LEFT;
+    pub const BE: u8 = BE_LEFT | BE_RIGHT;
+}
+
+fn decode_with(bytes: &[u8], bits: u8, l: u8) -> Option<u32> {
+    let b = &bytes[..bytes.len().min(4)];
+    let n = (bits as usize).div_ceil(8).max(1);
+    if b.len() < n {
+        return None;
+    }
+    let be = |s: &[u8]| s.iter().fold(0u32, |a, &x| (a << 8) | x as u32);
+    let v = match l {
+        layout::BE_LEFT => be(&b[..n]),
+        layout::BE_RIGHT => be(&b[b.len() - n..]),
+        layout::LE_LEFT => b[..n].iter().rev().fold(0u32, |a, &x| (a << 8) | x as u32),
+        _ => return None,
+    };
+    (bits >= 32 || v >> bits == 0).then_some(v)
+}
+
+/// Which layouts turn `bytes` into `expected`.
+pub fn matching_layouts(bytes: &[u8], bits: u8, expected: u32) -> u8 {
+    [layout::BE_LEFT, layout::BE_RIGHT, layout::LE_LEFT]
+        .into_iter()
+        .filter(|&l| decode_with(bytes, bits, l) == Some(expected))
+        .fold(0, |m, l| m | l)
+}
+
+/// Decode a reported frame using the layouts still considered possible.
+/// While nothing has been learned yet, fall back to the heuristic.
+pub fn frame_value_in(bytes: &[u8], bits: u8, layouts: u8) -> u32 {
+    if layouts != 0 && layouts != layout::ALL {
+        for l in [layout::BE_LEFT, layout::BE_RIGHT, layout::LE_LEFT] {
+            if layouts & l != 0 {
+                if let Some(v) = decode_with(bytes, bits, l) {
+                    return v;
+                }
+            }
+        }
+    }
+    frame_value(bytes, bits)
 }
 
 /// Interprets up to 4 frame bytes. The spec gives transmit frames in
@@ -100,6 +157,10 @@ pub fn frame_value(bytes: &[u8], bits: u8) -> u32 {
 }
 
 pub fn parse(data: &[u8], has_tick: bool, has_line: bool) -> Option<RawEvent> {
+    parse_with(data, has_tick, has_line, layout::ALL)
+}
+
+pub fn parse_with(data: &[u8], has_tick: bool, has_line: bool, layouts: u8) -> Option<RawEvent> {
     let mut i = 0;
     let tick = if has_tick {
         let t = u16::from_le_bytes([*data.first()?, *data.get(1)?]);
@@ -122,7 +183,7 @@ pub fn parse(data: &[u8], has_tick: bool, has_line: bool) -> Option<RawEvent> {
     let b0 = d.first().copied();
     use EventKind::*;
     let kind = match (etype, info) {
-        (0, 1..=32) => Sent { id: b0?, bits: info, value: frame_value(&d[1..], info) },
+        (0, 1..=32) => Sent { id: b0?, bits: info, value: frame_value_in(&d[1..], info, layouts) },
         (0, 60) => AutoAnswerSent { value: *d.get(1)? },
         (0, 61) => SendCollision { id: b0? },
         (0, 62) => SendBusError { id: b0? },
@@ -130,7 +191,7 @@ pub fn parse(data: &[u8], has_tick: bool, has_line: bool) -> Option<RawEvent> {
         (1, 0) => AnswerNo { id: b0? },
         (1, 8) => Answer { id: b0?, value: *d.get(1)? },
         (1, 63) => AnswerCollision { id: b0? },
-        (2, 1..=32) => Received { bits: info, value: frame_value(d, info) },
+        (2, 1..=32) => Received { bits: info, value: frame_value_in(d, info, layouts) },
         (2, 62) => StartStopOnly,
         (2, 63) => FramingError,
         (3, 0) => BusError,
@@ -145,13 +206,23 @@ pub fn parse(data: &[u8], has_tick: bool, has_line: bool) -> Option<RawEvent> {
         (3, 63) => MacroSuccess { macro_cmd: b0?, data: d[1..].to_vec() },
         _ => Unknown { status, data: d.to_vec() },
     };
-    Some(RawEvent { tick, line, kind })
+    let frame = match kind {
+        Sent { .. } => d.get(1..).unwrap_or_default().to_vec(),
+        Received { .. } => d.to_vec(),
+        _ => Vec::new(),
+    };
+    Some(RawEvent { tick, line, kind, frame, payload: data.to_vec() })
 }
 
 /// Builds an event payload (used by the simulator and tests).
 pub fn build(tick: u16, line: u8, etype: u8, info: u8, data: &[u8]) -> Vec<u8> {
-    let mut v = tick.to_le_bytes().to_vec();
-    v.push(line);
+    build_opt(Some(tick), Some(line), etype, info, data)
+}
+
+/// Like [`build`], with the optional tick and line fields left out when `None`.
+pub fn build_opt(tick: Option<u16>, line: Option<u8>, etype: u8, info: u8, data: &[u8]) -> Vec<u8> {
+    let mut v = tick.map(|t| t.to_le_bytes().to_vec()).unwrap_or_default();
+    v.extend(line);
     v.push((etype << 6) | (info & 0x3F));
     v.extend_from_slice(data);
     v
@@ -173,6 +244,25 @@ mod tests {
         let e = parse(&build(12, 0, 1, 8, &[5, 0xFE]), true, true).unwrap();
         assert_eq!(e.kind, EventKind::Answer { id: 5, value: 0xFE });
         assert_eq!(e.tick, Some(12));
+    }
+
+    #[test]
+    fn three_byte_payloads_need_a_learned_layout() {
+        // An occupancy event 00 0C 0B reported little-endian is ambiguous on its own...
+        let raw = [0x0B, 0x0C, 0x00];
+        assert_eq!(frame_value(&raw, 24), 0x0B0C00);
+        // ...but once our own frames show the interface is little-endian, it decodes correctly.
+        let learned = matching_layouts(&[0x30, 0xFE, 0x7F], 24, 0x7FFE30);
+        assert_eq!(learned, layout::LE_LEFT);
+        assert_eq!(frame_value_in(&raw, 24, learned), 0x000C0B);
+        // Big-endian, right-aligned in 4 bytes.
+        let l = matching_layouts(&[0, 0x7F, 0xFE, 0x30], 24, 0x7FFE30);
+        assert_eq!(l, layout::BE_RIGHT);
+        assert_eq!(frame_value_in(&[0, 0, 0x0C, 0x0B], 24, l), 0x000C0B);
+        // Big-endian, left-aligned in 4 bytes (heuristic gets this wrong).
+        let l = matching_layouts(&[0x7F, 0xFE, 0x30, 0], 24, 0x7FFE30);
+        assert_eq!(l, layout::BE_LEFT);
+        assert_eq!(frame_value_in(&[0, 0x0C, 0x0B, 0], 24, l), 0x000C0B);
     }
 
     #[test]
