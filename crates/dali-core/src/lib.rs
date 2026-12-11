@@ -9,6 +9,7 @@ pub mod event;
 pub mod luba;
 pub mod monitor;
 pub mod ops;
+pub mod scope;
 pub mod sim;
 
 pub use dongle::{ConnState, Dongle, DongleEvent, DongleInfo, FrameResult, ManagerConfig};

@@ -151,6 +151,10 @@
           <label class="check" title="Needed for broadcast addressing tests (INITIALISE 0xFF / 0x7F, other-address checks, reserved special commands, randomisation)"><input type="checkbox" id="cmp-iso" /> Isolated bus</label>
           <label class="check" title="Device is factory new or erased (use with address 'Unaddressed', needs isolated bus)"><input type="checkbox" id="cmp-factory" /> Factory-new device</label>
           <label class="check" title="Full reserved-command sweep, wider special-command sweep and the randomisation sample"><input type="checkbox" id="cmp-slow" /> Include slow tests</label>
+          <label class="cmp-field" title="Siglent SDS1000X-E (SCPI over LAN, port 5025). Probe on CH1 across the DALI bus. 'mock' simulates a scope.">Scope
+            <input type="text" id="cmp-scope" placeholder="192.168.107.125  (optional)" spellcheck="false" />
+          </label>
+          <button id="cmp-scope-test" class="btn small">Test scope</button>
           <label class="cmp-field">Random samples <input type="number" id="cmp-samples" value="400" min="50" max="1000" step="50" /></label>
         </div>
         <div class="cmp-actions">

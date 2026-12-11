@@ -470,3 +470,5 @@ select.dd-native { position: absolute !important; opacity: 0; pointer-events: no
 .cmp-st.manual, .cmp-st.info { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 40%, transparent); }
 .cmp-st.skip, .cmp-st.notrun { color: var(--faint); }
 tr.cmp-fail td.detail { color: var(--red); }
+
+.cmp-field input[type=text] { width: 210px; font-family: var(--mono); }

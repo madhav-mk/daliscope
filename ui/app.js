@@ -1366,6 +1366,7 @@ function cmpOptions() {
     isolated_bus: $('#cmp-iso').checked || address === 253,
     include_slow: $('#cmp-slow').checked,
     random_samples: Math.max(50, Math.min(1000, parseInt($('#cmp-samples').value, 10) || 400)),
+    scope: $('#cmp-scope').value.trim(),
   };
 }
 
@@ -1401,6 +1402,16 @@ $('#cmp-run').addEventListener('click', async () => {
     toast('Compliance run failed', err(e), 'err');
   }
   cmpSetRunning(false);
+});
+$('#cmp-scope').value = prefs.scope || '';
+$('#cmp-scope').addEventListener('change', () => { prefs.scope = $('#cmp-scope').value.trim(); savePrefs(); });
+$('#cmp-scope-test').addEventListener('click', async () => {
+  const addr = $('#cmp-scope').value.trim();
+  if (!addr) { toast('Scope', 'Enter the scope address first.', 'warn'); return; }
+  $('#cmp-scope-test').disabled = true;
+  try { toast('Scope reachable', await invoke('scope_idn', { addr })); }
+  catch (e) { toast('Scope', err(e), 'err'); }
+  $('#cmp-scope-test').disabled = false;
 });
 $('#cmp-cancel').addEventListener('click', () => invoke('cancel_job'));
 

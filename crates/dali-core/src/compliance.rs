@@ -18,6 +18,7 @@
 
 use crate::dongle::{DongleError, Result};
 use crate::ops::{dev, Ctx, DaliBus, Progress};
+use crate::scope::{self, Analysis, Instrument};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::thread::sleep;
@@ -75,11 +76,14 @@ pub struct Options {
     pub include_slow: bool,
     /// RANDOMISE samples for the randomisation test (DiiA uses 400).
     pub random_samples: u32,
+    /// Oscilloscope address (Siglent SDS1000X-E SCPI, `host[:port]`; `mock` for a
+    /// simulated scope). Empty = no scope measurements.
+    pub scope: String,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { address: 0, factory_new: false, isolated_bus: false, include_slow: false, random_samples: 400 }
+        Self { address: 0, factory_new: false, isolated_bus: false, include_slow: false, random_samples: 400, scope: String::new() }
     }
 }
 
@@ -160,6 +164,15 @@ struct Env<'a> {
     bank0: Option<Vec<Option<u8>>>,
     random_values: Vec<u32>,
     cancelled: bool,
+    scope: Option<Box<dyn Instrument>>,
+    scope_err: Option<String>,
+    captures: Vec<Capture>,
+}
+
+struct Capture {
+    forward: u32,
+    answer: Option<u8>,
+    a: Analysis,
 }
 
 const DEVICE: u8 = dev::DEVICE;
@@ -398,7 +411,15 @@ pub fn run(ctx: &Ctx, opts: &Options, emit: &dyn Fn(&TestResult)) -> Result<Repo
         return Err(DongleError::Other("Testing an unaddressed device (broadcast) needs 'Isolated bus'".into()));
     }
     let total = catalog().len();
-    let env = Env { ctx, o: opts, bank0: None, random_values: vec![], cancelled: false };
+    let (scope, scope_err) = if opts.scope.trim().is_empty() {
+        (None, None)
+    } else {
+        match scope::open(&opts.scope) {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    };
+    let env = Env { ctx, o: opts, bank0: None, random_values: vec![], cancelled: false, scope, scope_err, captures: vec![] };
     let mut r = Runner { env: Some(env), opts: opts.clone(), entries: vec![], results: vec![], emit: Some(emit), total, done: 0 };
     ctx.bus.note(&format!("Compliance run started (device {})", if opts.address == 0xFD { "unaddressed".to_string() } else { format!("A{}", opts.address) }));
     suite(&mut r);
@@ -581,10 +602,170 @@ const G_FRM: &str = "Frame size";
 const G_ADR: &str = "Addressing";
 const G_RND: &str = "Randomisation";
 const G_303: &str = "303 occupancy instance";
+const G_SC: &str = "Oscilloscope (Siglent)";
 const G_MAN: &str = "Bench checklist (not testable here)";
 
 fn hx(v: Option<u8>) -> String {
     v.map_or("no answer".into(), |x| format!("0x{x:02X}"))
+}
+
+
+fn scope_capture(e: &mut Env, sc: &mut dyn Instrument) -> Result<Out> {
+    let idn = sc.query("*IDN?")?;
+    scope::configure(sc)?;
+    let mut problems = vec![];
+    const N: usize = 5;
+    for k in 0..N {
+        e.stop_check()?;
+        (e.ctx.progress)(Progress { phase: "compliance".into(), message: format!("Scope capture {}/{N}", k + 1), fraction: 0.5 });
+        scope::arm(sc)?;
+        let fwd = dev::cmd(e.addr(), DEVICE, 0x30);
+        let ans = e.bus().query(24, fwd)?.value();
+        sc.on_transaction(fwd, ans);
+        if !scope::wait_done(sc, Duration::from_secs(4))? {
+            problems.push(format!("capture {}: scope did not trigger (probe on the bus? trigger 8 V falling)", k + 1));
+            continue;
+        }
+        let w = scope::fetch(sc)?;
+        match scope::analyse(&w) {
+            Ok(a) => e.captures.push(Capture { forward: fwd, answer: ans, a }),
+            Err(m) => problems.push(format!("capture {}: {m}", k + 1)),
+        }
+    }
+    let answered = e.captures.iter().filter(|c| c.answer.is_some()).count();
+    let text = format!("{idn}: {} of {N} captures analysed, DUT answered in {answered}", e.captures.len());
+    if problems.is_empty() { pass(text) } else { fail(format!("{text}. {}", problems.join("; "))) }
+}
+
+fn mm(v: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
+    v.fold(None, |a: Option<(f64, f64)>, x| Some(a.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x)))))
+}
+
+fn no_capture() -> Result<Out> {
+    Ok((Status::Skip, "No scope capture (set a scope address; see SC-02)".into()))
+}
+
+fn scope_suite(r: &mut Runner) {
+    r.t(m("SC-01", G_SC, "Scope reachable and configured (CH1 5 V/div, 5 ms/div, falling-edge single trigger)", "Siglent SCPI"), |e| {
+        if e.o.scope.trim().is_empty() {
+            return Ok((Status::Skip, "No scope address set. Enter the scope IP in the Compliance tab (or 'mock' to try it).".into()));
+        }
+        if let Some(m) = &e.scope_err {
+            return fail(m.clone());
+        }
+        let mut sc = e.scope.take().unwrap();
+        let q = sc.query("*IDN?");
+        e.scope = Some(sc);
+        info(q?)
+    });
+    r.t(m("SC-02", G_SC, "Capture 5 × QUERY DEVICE STATUS (forward frame + DUT answer)", "Siglent SCPI"), |e| {
+        let Some(mut sc) = e.scope.take() else { return no_capture() };
+        let res = scope_capture(e, sc.as_mut());
+        e.scope = Some(sc);
+        res
+    });
+    r.t(m("SC-03", G_SC, "Bus levels: high 9.5–22.5 V, low ≤ 6.5 V, no overshoot above 22.5 V", "101 §8 (indicative: 8-bit scope)"), |e| {
+        if e.captures.is_empty() {
+            return no_capture();
+        }
+        let hi = mm(e.captures.iter().map(|c| c.a.high as f64)).unwrap();
+        let lo = mm(e.captures.iter().map(|c| c.a.low as f64)).unwrap();
+        let pk = e.captures.iter().map(|c| c.a.peak as f64).fold(f64::MIN, f64::max);
+        let text = format!("high {:.1}–{:.1} V, low {:.1}–{:.1} V, peak {:.1} V", hi.0, hi.1, lo.0, lo.1, pk);
+        if hi.0 < 9.5 || hi.1 > 22.5 || lo.1 > 6.5 {
+            fail(text)
+        } else if pk > 22.5 {
+            warn(format!("{text}: peak above 22.5 V (ringing or 8-bit quantisation; check on the scope)"))
+        } else {
+            pass(text)
+        }
+    });
+    r.t(m("SC-04", G_SC, "DUT answer timing: half-bit 400–433.3 µs, double 800–866.7 µs", "101 §8 transmit timing (multi-master)"), |e| {
+        if e.captures.is_empty() {
+            return no_capture();
+        }
+        let ans: Vec<_> = e.captures.iter().filter(|c| c.answer.is_some()).filter_map(|c| c.a.frames.get(1)).collect();
+        if ans.is_empty() {
+            return fail("The DUT's answer frame was not seen on the scope. Probe on the bus? Wrong address?");
+        }
+        let short = mm(ans.iter().flat_map(|f| [f.short_us.0, f.short_us.1])).unwrap();
+        let long = mm(ans.iter().filter(|f| f.n_long > 0).flat_map(|f| [f.long_us.0, f.long_us.1]));
+        let mut bad = vec![];
+        if short.0 < 400.0 || short.1 > 433.3 {
+            bad.push(format!("half-bit {:.1}–{:.1} µs (limit 400–433.3)", short.0, short.1));
+        }
+        if let Some(l) = long {
+            if l.0 < 800.0 || l.1 > 866.7 {
+                bad.push(format!("double {:.1}–{:.1} µs (limit 800–866.7)", l.0, l.1));
+            }
+        }
+        let text = format!("half-bit {:.1}–{:.1} µs{}; {} frame(s)", short.0, short.1, long.map_or(String::new(), |l| format!(", double {:.1}–{:.1} µs", l.0, l.1)), ans.len());
+        verdict(bad.is_empty(), text, bad.join("; "))
+    });
+    r.t(m("SC-05", G_SC, "DUT rise and fall times (10–90 %) 3–25 µs", "101 §8 slopes (indicative)"), |e| {
+        if e.captures.is_empty() {
+            return no_capture();
+        }
+        let ans: Vec<_> = e.captures.iter().filter(|c| c.answer.is_some()).filter_map(|c| c.a.frames.get(1)).collect();
+        if ans.is_empty() {
+            return fail("The DUT's answer frame was not seen on the scope");
+        }
+        let rise = mm(ans.iter().flat_map(|f| f.rise_us.iter().copied()));
+        let fall = mm(ans.iter().flat_map(|f| f.fall_us.iter().copied()));
+        let (Some(rs), Some(fl)) = (rise, fall) else { return fail("No edges found in the answer frame") };
+        let text = format!("rise {:.1}–{:.1} µs, fall {:.1}–{:.1} µs", rs.0, rs.1, fl.0, fl.1);
+        let ok = rs.0 >= 3.0 && rs.1 <= 25.0 && fl.0 >= 3.0 && fl.1 <= 25.0;
+        if ok {
+            pass(text)
+        } else {
+            fail(format!("{text} (limit 3–25 µs). Scope sampling may blur very fast edges; verify with ProbitLab2."))
+        }
+    });
+    r.t(m("SC-06", G_SC, "Answer settling time: 7–22 Te after the forward frame", "101 §8 timing"), |e| {
+        if e.captures.is_empty() {
+            return no_capture();
+        }
+        let gaps: Vec<f64> = e
+            .captures
+            .iter()
+            .filter(|c| c.answer.is_some())
+            .filter_map(|c| match (c.a.frames.first(), c.a.frames.get(1)) {
+                (Some(f), Some(b)) => Some((b.t_start - f.t_end) / (f.te_us * 1e-6)),
+                _ => None,
+            })
+            .collect();
+        let Some(g) = mm(gaps.iter().copied()) else { return fail("No forward + answer frame pair on the scope") };
+        verdict(g.0 >= 7.0 && g.1 <= 22.0, format!("{:.1}–{:.1} Te", g.0, g.1), format!("{:.1}–{:.1} Te (limit 7–22)", g.0, g.1))
+    });
+    r.t(m("SC-07", G_SC, "Scope decode matches what the dongle sent and received", "sanity check of probe and decoder"), |e| {
+        if e.captures.is_empty() {
+            return no_capture();
+        }
+        let mut bad = vec![];
+        for (k, c) in e.captures.iter().enumerate() {
+            match c.a.frames.first() {
+                Some(f) if f.bits == 24 && f.value == c.forward => {}
+                Some(f) => bad.push(format!("capture {}: forward decoded {} bits 0x{:X}, sent 0x{:06X}", k + 1, f.bits, f.value, c.forward)),
+                None => bad.push(format!("capture {}: no forward frame", k + 1)),
+            }
+            if let Some(a) = c.answer {
+                match c.a.frames.get(1) {
+                    Some(f) if f.bits == 8 && f.value == a as u32 => {}
+                    Some(f) => bad.push(format!("capture {}: answer decoded {} bits 0x{:X}, dongle saw 0x{a:02X}", k + 1, f.bits, f.value)),
+                    None => bad.push(format!("capture {}: answer 0x{a:02X} not on the scope", k + 1)),
+                }
+            }
+        }
+        verdict(bad.is_empty(), "Scope and dongle agree on every frame", bad.join("; "))
+    });
+    r.t(m("SC-08", G_SC, "Dongle forward-frame timing (reference for the measurement)", "info"), |e| {
+        if e.captures.is_empty() {
+            return no_capture();
+        }
+        let f: Vec<_> = e.captures.iter().filter_map(|c| c.a.frames.first()).collect();
+        let Some(s) = mm(f.iter().flat_map(|x| [x.short_us.0, x.short_us.1])) else { return fail("No forward frame") };
+        info(format!("half-bit {:.1}–{:.1} µs (Lunatone interface; should sit at about 416.7 µs)", s.0, s.1))
+    });
 }
 
 fn suite(r: &mut Runner) {
@@ -1264,11 +1445,13 @@ fn suite(r: &mut Runner) {
         }
     });
 
+    scope_suite(r);
+
     // ------------------------------------------------- Bench checklist
     r.manual(m("MN-01", G_MAN, "Bus polarity independence", "101 §8"), "Connect the sensor with both polarities. It must work in both.");
     r.manual(m("MN-02", G_MAN, "Receive thresholds and voltage range (9.5–22.5 V, 11.5 V high)", "101 §8"), "Test with a variable DALI supply and a signal generator, ProbitLab2 or a scope.");
     r.manual(m("MN-03", G_MAN, "Current draw ≤ declared, overshoot ≤ 22.5 nC", "101 §8; 103 §8"), "Measure bus current in idle and transmitting, plus transmit charge, on the bench.");
-    r.manual(m("MN-04", G_MAN, "Transmit timing: half-bit 400–433.3 µs, double 800–866.7 µs, rise/fall 3–25 µs", "101 §8 (multi-master)"), "Capture the sensor's event frames on a scope (≥ 50 frames). Daliscope can trigger events, but cannot measure edges.");
+    r.manual(m("MN-04", G_MAN, "Transmit timing: half-bit 400–433.3 µs, double 800–866.7 µs, rise/fall 3–25 µs", "101 §8 (multi-master)"), "Set a scope address to measure the sensor's answer frames (SC-04..06). Sensor-originated event frames still need a capture of a real event (wave at the sensor, trigger on the falling edge).");
     r.manual(m("MN-05", G_MAN, "Receive tolerance and bus-fault recovery (40 ms interruptions)", "101 §8; DiiA timing tests"), "Needs a frame generator with controlled edge timing (ProbitLab2).");
     r.manual(m("MN-06", G_MAN, "Receiver ready ≤ 450 ms after power-up (1.2 s if bus-powered)", "103 start-up"), "Power-cycle the bus and send QUERY DEVICE STATUS repeatedly; note the first answer time.");
     r.manual(m("MN-07", G_MAN, "Settings survive a power cycle (event filter, priority, scheme, groups, short address), saved ≤ 30 s", "103 persistence"), "Change settings, wait 30 s, cut bus power, then re-run RS-09 … RS-12 style reads without RESET.");

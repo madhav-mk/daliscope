@@ -29,6 +29,11 @@ without Windows.
   Markdown, CSV or JSON. It is a **pre-check, not certification**: DiiA
   certification still needs ProbitLab2 / ProbitBench. It sends RESET and
   temporarily changes settings on the device under test, so use a bench bus.
+  With a Siglent SDS1000X-E on the LAN (probe on CH1 across the bus, address in
+  the Scope field) it also measures bus levels, the sensor's answer-frame bit
+  timing, rise/fall times and the answer settling time (7–22 Te), and checks
+  that the scope's decode matches what the dongle sent and received. Scope
+  figures are indicative (8-bit samples); ProbitLab2 stays the reference.
 - **Simulator.** A virtual DALI-2 USB with drivers and occupancy sensors that
   speaks the real protocol, so you can try everything without hardware.
 
@@ -89,6 +94,7 @@ crates/dali-core/      protocol + logic (no GUI)
   dongle.rs            plug-and-play manager, request/response + frame-id matching
   ops.rs               scan, addressing, gear/device read/write, memory banks
   compliance.rs        DALI-2 input-device compliance suite (103 / 303)
+  scope.rs             Siglent SDS1000X-E SCPI client + DALI waveform analyser
   sim.rs               simulated interface + virtual DALI bus
 src-tauri/             desktop shell (Tauri 2)
 ui/                    front end (plain HTML/CSS/JS, no build step)

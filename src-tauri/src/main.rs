@@ -297,6 +297,17 @@ async fn run_compliance(handle: AppHandle, options: dali_core::compliance::Optio
     .await
 }
 
+/// Connect to a scope and return its *IDN? reply (also used for the "Test scope" button).
+#[tauri::command]
+async fn scope_idn(addr: String) -> CmdResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut s = dali_core::scope::open(&addr).map_err(err)?;
+        s.query("*IDN?").map_err(err)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Save the report (JSON, CSV or Markdown by extension) and optionally the random values.
 #[tauri::command]
 fn save_text(path: String, text: String) -> CmdResult<()> {
@@ -490,6 +501,7 @@ fn main() {
             read_bank,
             compliance_catalog,
             run_compliance,
+            scope_idn,
             save_text,
             write_gear,
             write_device,
