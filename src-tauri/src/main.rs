@@ -276,6 +276,33 @@ async fn address(handle: AppHandle, gear: bool, devices: bool, mode: AddressingM
     .await
 }
 
+// ---------------------------------------------------------------------------
+// Compliance (IEC 62386-103 / -303 bench pre-check)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn compliance_catalog() -> Vec<dali_core::compliance::CatalogEntry> {
+    dali_core::compliance::catalog()
+}
+
+/// Run the suite; each result is also emitted as `compliance://result` while it runs.
+#[tauri::command]
+async fn run_compliance(handle: AppHandle, options: dali_core::compliance::Options) -> CmdResult<dali_core::compliance::Report> {
+    let h = handle.clone();
+    run_job(&handle, "compliance", move |ctx| {
+        dali_core::compliance::run(ctx, &options, &|r| {
+            let _ = h.emit("compliance://result", r);
+        })
+    })
+    .await
+}
+
+/// Save the report (JSON, CSV or Markdown by extension) and optionally the random values.
+#[tauri::command]
+fn save_text(path: String, text: String) -> CmdResult<()> {
+    std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn read_gear(handle: AppHandle, address: u8) -> CmdResult<ops::GearInfo> {
     run_job(&handle, "read", move |ctx| ops::read_gear(ctx, address, true)).await
@@ -461,6 +488,9 @@ fn main() {
             read_gear,
             read_device,
             read_bank,
+            compliance_catalog,
+            run_compliance,
+            save_text,
             write_gear,
             write_device,
             gear_level,

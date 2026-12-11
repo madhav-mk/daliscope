@@ -15,6 +15,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-view="monitor" role="tab">Bus monitor</button>
       <button class="tab" data-view="devices" role="tab">Devices</button>
+      <button class="tab" data-view="compliance" role="tab">Compliance</button>
       <button class="tab" data-view="settings" role="tab">Settings</button>
     </nav>
     <div class="spacer"></div>
@@ -137,6 +138,39 @@
           <div id="dev-tree" class="dev-tree"></div>
         </div>
         <div id="dev-detail" class="dev-detail"></div>
+      </div>
+    </section>
+
+    <!-- ======================= COMPLIANCE ======================= -->
+    <section id="view-compliance" class="view">
+      <div class="cmp-top">
+        <div class="cmp-opts">
+          <label class="cmp-field">Device under test
+            <select id="cmp-addr" title="Short address of the input device"></select>
+          </label>
+          <label class="check" title="Needed for broadcast addressing tests (INITIALISE 0xFF / 0x7F, other-address checks, reserved special commands, randomisation)"><input type="checkbox" id="cmp-iso" /> Isolated bus</label>
+          <label class="check" title="Device is factory new or erased (use with address 'Unaddressed', needs isolated bus)"><input type="checkbox" id="cmp-factory" /> Factory-new device</label>
+          <label class="check" title="Full reserved-command sweep, wider special-command sweep and the randomisation sample"><input type="checkbox" id="cmp-slow" /> Include slow tests</label>
+          <label class="cmp-field">Random samples <input type="number" id="cmp-samples" value="400" min="50" max="1000" step="50" /></label>
+        </div>
+        <div class="cmp-actions">
+          <button id="cmp-run" class="btn primary">Run compliance tests</button>
+          <button id="cmp-cancel" class="btn hidden">Cancel</button>
+          <button id="cmp-export" class="btn" disabled>Export report…</button>
+          <button id="cmp-export-rnd" class="btn" disabled title="randomAddress values for dali_random_check.py">Export random values…</button>
+        </div>
+        <div id="cmp-warn" class="cmp-warn">
+          Bench tool, not a certification. It sends RESET and changes settings on the device under test (it restores what it changes). Run it on a bench bus, not on a live installation. With 'Isolated bus' off, only commands addressed to the one device are sent.
+        </div>
+        <div id="cmp-summary" class="cmp-summary"></div>
+        <div class="bar cmp-bar hidden" id="cmp-barwrap"><div id="cmp-bar"></div></div>
+        <div id="cmp-progress" class="cmp-progress"></div>
+      </div>
+      <div class="cmp-table-wrap">
+        <table id="cmp-table" class="cmp-table">
+          <thead><tr><th>ID</th><th>Test</th><th>Reference</th><th>Result</th><th>Detail</th></tr></thead>
+          <tbody id="cmp-body"></tbody>
+        </table>
       </div>
     </section>
 

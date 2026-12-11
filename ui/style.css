@@ -444,3 +444,29 @@ select.dd-native { position: absolute !important; opacity: 0; pointer-events: no
 #tx-template + .dd-btn { width: 210px; }
 #s-port + .dd-btn { width: 220px; }
 .form .ctl .dd-btn { min-width: 84px; }
+
+/* ---------------- Compliance ---------------- */
+.cmp-top { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); display: grid; gap: 10px; }
+.cmp-opts { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+.cmp-field { display: flex; gap: 8px; align-items: center; color: var(--muted); }
+.cmp-field select, .cmp-field input { background: var(--panel-2); color: var(--text); border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 8px; font: inherit; }
+.cmp-field input[type=number] { width: 80px; }
+.cmp-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.cmp-warn { font-size: 12px; color: var(--amber); }
+.cmp-summary { display: flex; gap: 8px; flex-wrap: wrap; min-height: 22px; }
+.cmp-bar { height: 6px; }
+.cmp-progress { font-size: 12px; color: var(--muted); min-height: 16px; }
+.cmp-table-wrap { flex: 1; overflow: auto; }
+.cmp-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.cmp-table th { position: sticky; top: 0; background: var(--panel); text-align: left; color: var(--muted); font-weight: 500; padding: 6px 10px; border-bottom: 1px solid var(--line); z-index: 1; }
+.cmp-table td { padding: 5px 10px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); vertical-align: top; }
+.cmp-table td.id, .cmp-table td.ref { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+.cmp-table td.detail { color: var(--muted); word-break: break-word; }
+.cmp-table tr.group td { background: var(--panel-2); font-weight: 600; color: var(--text); padding: 6px 10px; }
+.cmp-st { display: inline-block; min-width: 64px; text-align: center; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-2); color: var(--muted); }
+.cmp-st.pass { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+.cmp-st.fail { color: var(--red); border-color: color-mix(in srgb, var(--red) 55%, transparent); background: color-mix(in srgb, var(--red) 10%, transparent); }
+.cmp-st.warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, transparent); }
+.cmp-st.manual, .cmp-st.info { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 40%, transparent); }
+.cmp-st.skip, .cmp-st.notrun { color: var(--faint); }
+tr.cmp-fail td.detail { color: var(--red); }

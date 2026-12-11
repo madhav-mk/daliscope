@@ -2,6 +2,7 @@
 //! DALI (IEC 62386) decoder, bus monitor, commissioning operations and a
 //! simulated interface for development without hardware.
 
+pub mod compliance;
 pub mod dali;
 pub mod dongle;
 pub mod event;

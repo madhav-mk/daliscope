@@ -175,6 +175,20 @@ struct Instance {
     value: u16,
 }
 
+/// Memory bank 0 as 62386-103 ed2 requires (last location 0x1C).
+fn bank0_strict(gtin: u64, serial: u64, fw: (u8, u8), dev_units: u8) -> Vec<u8> {
+    let mut b = bank0(gtin, serial, fw, 0, dev_units);
+    b.resize(0x1D, 0);
+    b[0] = 0x1C;
+    b[0x15] = 0x0C;
+    b[0x16] = 0xFF;
+    b[0x17] = 0x0C;
+    b[0x1A] = 0;
+    b[0x1B] = 0xFF;
+    b[0x1C] = 0;
+    b
+}
+
 #[derive(Clone)]
 struct Device {
     short: Option<u8>,
@@ -186,9 +200,42 @@ struct Device {
     instances: Vec<Instance>,
     bank0: Vec<u8>,
     quiescent: bool,
+    /// Standards-strict behaviour (see `Sim::reference`): computed resetState,
+    /// RESET, 62386-103 ed2 / 303 Amd1 versions and defaults.
+    strict: bool,
 }
 
 impl Device {
+    /// 62386-103 resetState: every resettable variable holds its reset value.
+    fn is_reset(&self, dtr: [u8; 3]) -> bool {
+        dtr == [0; 3]
+            && self.s.random == 0xFF_FFFF
+            && self.groups == 0
+            && !self.quiescent
+            && self.instances.iter().all(|i| {
+                i.scheme == 0 && i.filter == 0x03 && i.priority == 4 && i.pgroup == 255 && i.g1 == 255 && i.g2 == 255 && i.enabled
+            })
+    }
+
+    fn reset(&mut self) {
+        self.s.random = 0xFF_FFFF;
+        self.groups = 0;
+        self.quiescent = false;
+        self.op_mode = 0;
+        for i in &mut self.instances {
+            i.scheme = 0;
+            i.filter = 0x03;
+            i.priority = 4;
+            i.pgroup = 255;
+            i.g1 = 255;
+            i.g2 = 255;
+            i.enabled = true;
+            i.deadtime = 2;
+            i.report = 20;
+            i.resolution = 2;
+        }
+    }
+
     fn matches(&self, a: u8) -> bool {
         if a & 0x80 == 0 {
             self.short == Some((a >> 1) & 0x3F)
@@ -343,7 +390,24 @@ impl Sim {
             }],
             bank0: bank0(9010342007000 + serial % 1000, serial, (1, 4), 0, 1),
             quiescent: false,
+            strict: false,
         }
+    }
+
+    /// A single presence sensor behaving as 62386-103 ed2 + 303 Amd1 require.
+    /// `factory_new`: no short address, randomAddress 0xFFFFFF. Used by the
+    /// Compliance tests so the checks themselves can be verified offline.
+    pub fn reference(short: Option<u8>, factory_new: bool) -> Self {
+        let mut s = Self::empty();
+        let mut d = Self::sensor(short, 0xFF_FFFF, 5001);
+        d.strict = true;
+        d.bank0 = bank0_strict(9010342007001, 5001, (1, 4), 1);
+        d.reset();
+        if !factory_new {
+            d.s.random = 0x12_3456;
+        }
+        s.devices = vec![d];
+        s
     }
 
     fn tick(&self, t: Instant) -> u16 {
@@ -611,6 +675,9 @@ impl Sim {
     }
 
     fn exec16(&mut self, v: u32, t: Instant) -> Answer {
+        if self.gear.is_empty() {
+            return Answer::None; // input-device-only bus: 16-bit frames are for gear
+        }
         let a = (v >> 8) as u8;
         let d = v as u8;
         let edt = self.edt.take();
@@ -1015,10 +1082,20 @@ impl Sim {
                         d.power_cycle_notify = false;
                         None
                     }
-                    0x30 => Some(if d.short.is_none() { 0x04 } else { 0 } | if d.quiescent { 0x02 } else { 0 }),
+                    0x10 if d.strict => {
+                        d.reset();
+                        self.dtr = [0; 3];
+                        self.dev_search = 0xFF_FFFF;
+                        None
+                    }
+                    0x30 => Some(
+                        if d.short.is_none() { 0x04 } else { 0 }
+                            | if d.quiescent { 0x02 } else { 0 }
+                            | if d.strict && d.is_reset(dtr) { 0x40 } else { 0 },
+                    ),
                     0x31 | 0x32 => None,
                     0x33 => yes(d.short.is_none()),
-                    0x34 => Some(0x08),
+                    0x34 => Some(if d.strict { 0x0C } else { 0x08 }),
                     0x35 => Some(d.instances.len() as u8),
                     0x36 => Some(dtr[0]),
                     0x37 => Some(dtr[1]),
@@ -1027,7 +1104,7 @@ impl Sim {
                     0x3A => Some((d.s.random >> 8) as u8),
                     0x3B => Some(d.s.random as u8),
                     0x3C => {
-                        let r = if dtr[1] == 0 { d.bank0.get(dtr[0] as usize).copied() } else { None };
+                        let r = if dtr[1] == 0 && !(d.strict && dtr[0] == 1) { d.bank0.get(dtr[0] as usize).copied() } else { None };
                         self.dtr[0] = self.dtr[0].wrapping_add(1);
                         r
                     }
@@ -1039,11 +1116,12 @@ impl Sim {
                     0x46 => Some(0x02),
                     0x47 => {
                         if dtr[0] == 3 {
-                            Some(0x08)
+                            Some(if d.strict { 0x09 } else { 0x08 })
                         } else {
                             None
                         }
                     }
+                    0x48 if d.strict => yes(d.is_reset(dtr)),
                     0x48 => None,
                     _ => None,
                 };
@@ -1056,10 +1134,12 @@ impl Sim {
                 if !self.devices[di].inst_matches(i, ii) {
                     continue;
                 }
+                let strict = self.devices[di].strict;
                 let inst = &mut self.devices[di].instances[ii];
                 let yes = |b: bool| if b { Some(0xFF) } else { None };
                 let r = match o {
                     0x20 => None,
+                    0x29 if strict && inst.itype == 3 => Some(0x00),
                     0x21 => {
                         inst.hold = dtr[0];
                         None
@@ -1105,7 +1185,7 @@ impl Sim {
                         None
                     }
                     0x68 => {
-                        inst.filter = dtr[0] as u32 | (dtr[1] as u32) << 8 | (dtr[2] as u32) << 16;
+                        inst.filter = (dtr[0] as u32 | (dtr[1] as u32) << 8 | (dtr[2] as u32) << 16) & if strict { 0x1F } else { u32::MAX };
                         None
                     }
                     0x80 => Some(inst.itype),

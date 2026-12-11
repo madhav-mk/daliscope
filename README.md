@@ -19,6 +19,16 @@ without Windows.
   curve, live level control. Devices: application controller, groups,
   instances (event scheme, priority, groups, filter) and 303 deadtime, hold
   and report timers. Every write is read back and verified. Memory bank viewer.
+- **Compliance (new in 0.2).** A *Compliance* tab with a table of ~60 automated
+  checks for DALI-2 input devices (IEC 62386-103 ed2 + 303 incl. Amd1): version
+  numbers, memory bank 0 layout, reset and default values, `QUERY RESET STATE`,
+  config-command rules, reserved command ranges, frame-size violations,
+  addressing (INITIALISE / RANDOMISE / COMPARE / PROGRAM SHORT ADDRESS) and the
+  randomisation statistics (NIST frequency, block-frequency, runs). Electrical
+  and timing items appear as a manual bench checklist. Reports export as
+  Markdown, CSV or JSON. It is a **pre-check, not certification**: DiiA
+  certification still needs ProbitLab2 / ProbitBench. It sends RESET and
+  temporarily changes settings on the device under test, so use a bench bus.
 - **Simulator.** A virtual DALI-2 USB with drivers and occupancy sensors that
   speaks the real protocol, so you can try everything without hardware.
 
@@ -78,6 +88,7 @@ crates/dali-core/      protocol + logic (no GUI)
   monitor.rs           events -> timestamped monitor records (tick unwrapping)
   dongle.rs            plug-and-play manager, request/response + frame-id matching
   ops.rs               scan, addressing, gear/device read/write, memory banks
+  compliance.rs        DALI-2 input-device compliance suite (103 / 303)
   sim.rs               simulated interface + virtual DALI bus
 src-tauri/             desktop shell (Tauri 2)
 ui/                    front end (plain HTML/CSS/JS, no build step)

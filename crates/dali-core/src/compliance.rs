@@ -1,0 +1,1280 @@
+//! Compliance checks for a DALI-2 *input device* (IEC 62386-103 ed2 with
+//! 62386-303 occupancy-sensor instances, incl. Amendment 1).
+//!
+//! This is a bench pre-check, **not** a certification: DiiA certification needs
+//! ProbitLab2 / ProbitBench. Everything that is visible at the protocol level
+//! through the Lunatone interface is automated here. Electrical and timing
+//! tests (62386-101 clause 8, rise/fall times, bit timing, start-up time) and
+//! anything needing a power cycle are listed as `Manual` rows so the table also
+//! works as a checklist.
+//!
+//! Test expectations come from the 62386-103 / -303 variable tables and from the
+//! DiiA 103 test procedure (memory bank 0 checks, reserved command ranges,
+//! frame-size violations, reset values, randomisation). Clause references are
+//! indicative.
+//!
+//! The suite is declared once in [`suite`]; [`catalog`] runs it in "dry" mode to
+//! list every test (so the UI can show them as *Not run*), [`run`] executes it.
+
+use crate::dongle::{DongleError, Result};
+use crate::ops::{dev, Ctx, DaliBus, Progress};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Pass,
+    Fail,
+    /// Deviates from the standard's default/recommendation or could not be judged.
+    Warn,
+    /// Not run (needs an option such as "isolated bus").
+    Skip,
+    /// Cannot be tested through the interface; do it on the bench.
+    Manual,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestResult {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub clause: String,
+    pub status: Status,
+    pub detail: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub clause: String,
+    pub manual: bool,
+    /// Needs the "isolated bus" confirmation (affects other devices on the bus).
+    pub needs_isolated: bool,
+    /// Long-running; only with "include slow tests".
+    pub slow: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// Short address (0–63) of the device under test, or 0xFD for a factory-new
+    /// (unaddressed) device — the latter needs an isolated bus.
+    pub address: u8,
+    /// The device is factory new / was just erased: also check factory defaults.
+    pub factory_new: bool,
+    /// Only the device under test is on this DALI bus (no luminaires, no other sensors).
+    pub isolated_bus: bool,
+    /// Also run the slow tests (full randomisation sample, full reserved-command sweep).
+    pub include_slow: bool,
+    /// RANDOMISE samples for the randomisation test (DiiA uses 400).
+    pub random_samples: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { address: 0, factory_new: false, isolated_bus: false, include_slow: false, random_samples: 400 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Summary {
+    pub pass: u32,
+    pub fail: u32,
+    pub warn: u32,
+    pub skip: u32,
+    pub manual: u32,
+    pub info: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub address: u8,
+    pub results: Vec<TestResult>,
+    pub summary: Summary,
+    /// randomAddress values collected by the randomisation test (24-bit each).
+    pub random_values: Vec<u32>,
+    pub cancelled: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Test plumbing
+// ---------------------------------------------------------------------------
+
+type Out = (Status, String);
+
+fn pass(s: impl Into<String>) -> Result<Out> {
+    Ok((Status::Pass, s.into()))
+}
+fn fail(s: impl Into<String>) -> Result<Out> {
+    Ok((Status::Fail, s.into()))
+}
+fn warn(s: impl Into<String>) -> Result<Out> {
+    Ok((Status::Warn, s.into()))
+}
+fn info(s: impl Into<String>) -> Result<Out> {
+    Ok((Status::Info, s.into()))
+}
+fn verdict(ok: bool, good: impl Into<String>, bad: impl Into<String>) -> Result<Out> {
+    if ok {
+        pass(good)
+    } else {
+        fail(bad)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Meta {
+    id: &'static str,
+    group: &'static str,
+    name: &'static str,
+    clause: &'static str,
+    isolated: bool,
+    slow: bool,
+}
+
+const fn m(id: &'static str, group: &'static str, name: &'static str, clause: &'static str) -> Meta {
+    Meta { id, group, name, clause, isolated: false, slow: false }
+}
+impl Meta {
+    const fn iso(mut self) -> Self {
+        self.isolated = true;
+        self
+    }
+    const fn slow(mut self) -> Self {
+        self.slow = true;
+        self
+    }
+}
+
+/// Everything a running test needs.
+struct Env<'a> {
+    ctx: &'a Ctx<'a>,
+    o: &'a Options,
+    bank0: Option<Vec<Option<u8>>>,
+    random_values: Vec<u32>,
+    cancelled: bool,
+}
+
+const DEVICE: u8 = dev::DEVICE;
+
+impl Env<'_> {
+    fn bus(&self) -> &dyn DaliBus {
+        self.ctx.bus
+    }
+    fn addr(&self) -> u8 {
+        if self.o.address == 0xFD {
+            0xFD
+        } else {
+            dev::short(self.o.address & 0x3F)
+        }
+    }
+    fn stop_check(&mut self) -> Result<()> {
+        if self.ctx.cancel.load(Ordering::Relaxed) {
+            self.cancelled = true;
+            return Err(DongleError::Other("cancelled".into()));
+        }
+        Ok(())
+    }
+    /// Query on instance byte `inst`; None = no answer.
+    fn q(&self, inst: u8, op: u8) -> Result<Option<u8>> {
+        Ok(self.bus().query(24, dev::cmd(self.addr(), inst, op))?.value())
+    }
+    fn qdev(&self, op: u8) -> Result<Option<u8>> {
+        self.q(DEVICE, op)
+    }
+    fn qi(&self, op: u8) -> Result<Option<u8>> {
+        self.q(0, op)
+    }
+    fn yes(&self, inst: u8, op: u8) -> Result<bool> {
+        Ok(self.bus().query(24, dev::cmd(self.addr(), inst, op))?.yes())
+    }
+    /// Configuration command: sent twice.
+    fn cfg(&self, inst: u8, op: u8) -> Result<()> {
+        self.bus().send(24, dev::cmd(self.addr(), inst, op), true)
+    }
+    fn dtr(&self, n: u8, v: u8) -> Result<()> {
+        self.bus().send(24, dev::special(dev::DTR0 + n, v), false)
+    }
+    fn sp(&self, instr: u8, d: u8, twice: bool) -> Result<()> {
+        self.bus().send(24, dev::special(instr, d), twice)
+    }
+    fn sp_q(&self, instr: u8, d: u8) -> Result<bool> {
+        Ok(self.bus().query(24, dev::special(instr, d))?.yes())
+    }
+    fn reset_state(&self) -> Result<bool> {
+        self.yes(DEVICE, 0x48)
+    }
+    fn dtrs(&self) -> Result<[Option<u8>; 3]> {
+        Ok([self.qdev(0x36)?, self.qdev(0x37)?, self.qdev(0x38)?])
+    }
+    fn wait(&self, ms: u64) -> Result<()> {
+        sleep(Duration::from_millis(ms));
+        Ok(())
+    }
+    /// RESET (twice) and wait for the device to finish (the standard allows 300 ms).
+    fn reset(&self) -> Result<()> {
+        self.dtr(0, 0)?;
+        self.cfg(DEVICE, 0x10)?;
+        self.wait(450)
+    }
+    fn search(&self, v: u32) -> Result<()> {
+        self.sp(0x05, (v >> 16) as u8, false)?;
+        self.sp(0x06, (v >> 8) as u8, false)?;
+        self.sp(0x07, v as u8, false)
+    }
+    fn random_address(&self) -> Result<Option<u32>> {
+        let h = self.qdev(0x39)?;
+        let mu = self.qdev(0x3A)?;
+        let l = self.qdev(0x3B)?;
+        Ok(match (h, mu, l) {
+            (Some(h), Some(mu), Some(l)) => Some((h as u32) << 16 | (mu as u32) << 8 | l as u32),
+            _ => None,
+        })
+    }
+    /// 24-step binary search with COMPARE for the smallest randomAddress ≤ search.
+    fn find_random(&self) -> Result<Option<u32>> {
+        self.search(0xFF_FFFF)?;
+        if !self.sp_q(0x03, 0)? {
+            return Ok(None);
+        }
+        let (mut lo, mut hi) = (0u32, 0xFF_FFFFu32);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            self.search(mid)?;
+            if self.sp_q(0x03, 0)? {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Ok(Some(lo))
+    }
+    fn short_arg(&self) -> u8 {
+        self.o.address & 0x3F
+    }
+    fn bank0_byte(&self, i: usize) -> Option<u8> {
+        self.bank0.as_ref().and_then(|b| b.get(i).copied().flatten())
+    }
+    fn read_bank0(&mut self) -> Result<()> {
+        if self.bank0.is_none() {
+            self.dtr(1, 0)?;
+            self.dtr(0, 0)?;
+            let read = dev::cmd(self.addr(), DEVICE, 0x3C);
+            let mut out = vec![];
+            if let Some(last) = self.bus().query(24, read)?.value() {
+                out.push(Some(last));
+                for _ in 1..=last.min(0x7F) {
+                    out.push(self.bus().query(24, read)?.value());
+                }
+            }
+            self.bank0 = Some(out);
+        }
+        Ok(())
+    }
+    fn read_loc(&self, bank: u8, loc: u8) -> Result<Option<u8>> {
+        self.dtr(1, bank)?;
+        self.dtr(0, loc)?;
+        self.qdev(0x3C)
+    }
+}
+
+struct Runner<'a> {
+    env: Option<Env<'a>>,
+    opts: Options,
+    entries: Vec<CatalogEntry>,
+    results: Vec<TestResult>,
+    emit: Option<&'a dyn Fn(&TestResult)>,
+    total: usize,
+    done: usize,
+}
+
+impl<'a> Runner<'a> {
+    fn record(&mut self, mt: Meta, manual: bool) {
+        self.entries.push(CatalogEntry {
+            id: mt.id.into(),
+            group: mt.group.into(),
+            name: mt.name.into(),
+            clause: mt.clause.into(),
+            manual,
+            needs_isolated: mt.isolated,
+            slow: mt.slow,
+        });
+    }
+    fn push(&mut self, mt: Meta, status: Status, detail: String, ms: u64) {
+        let r = TestResult {
+            id: mt.id.into(),
+            group: mt.group.into(),
+            name: mt.name.into(),
+            clause: mt.clause.into(),
+            status,
+            detail,
+            duration_ms: ms,
+        };
+        if let Some(e) = self.emit {
+            e(&r);
+        }
+        self.results.push(r);
+    }
+    fn halted(&self) -> bool {
+        self.env.as_ref().is_some_and(|e| e.cancelled)
+    }
+    /// An automated test.
+    fn t(&mut self, mt: Meta, body: impl FnOnce(&mut Env) -> Result<Out>) {
+        self.record(mt, false);
+        if self.env.is_none() || self.halted() {
+            return;
+        }
+        let skip = if mt.isolated && !self.opts.isolated_bus {
+            Some("Needs the bus to be isolated (only the device under test). Tick 'Isolated bus' to run.")
+        } else if mt.slow && !self.opts.include_slow {
+            Some("Slow test; tick 'Include slow tests' to run.")
+        } else {
+            None
+        };
+        if let Some(why) = skip {
+            self.push(mt, Status::Skip, why.to_string(), 0);
+            self.done += 1;
+            return;
+        }
+        self.step_msg(mt.name);
+        let t0 = Instant::now();
+        let res = body(self.env.as_mut().unwrap());
+        let ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok((s, d)) => self.push(mt, s, d, ms),
+            Err(DongleError::Other(e)) if e == "cancelled" => {
+                self.env.as_mut().unwrap().cancelled = true;
+            }
+            Err(e @ (DongleError::NotConnected | DongleError::Timeout)) => {
+                self.push(mt, Status::Fail, format!("Interface error: {e}"), ms);
+                self.env.as_mut().unwrap().cancelled = true;
+            }
+            Err(e) => self.push(mt, Status::Fail, format!("Bus error: {e}"), ms),
+        }
+        self.done += 1;
+        // Leave the bus tidy between tests.
+        let env = self.env.as_mut().unwrap();
+        let _ = env.bus().send(24, dev::special(0x00, 0), false);
+    }
+    /// A checklist row that cannot be automated.
+    fn manual(&mut self, mt: Meta, how: &'static str) {
+        self.record(mt, true);
+        if self.env.is_some() {
+            self.push(mt, Status::Manual, how.to_string(), 0);
+        }
+    }
+    fn step_msg(&self, name: &str) {
+        if let Some(env) = &self.env {
+            let f = if self.total > 0 { self.done as f32 / self.total as f32 } else { 0.0 };
+            (env.ctx.progress)(Progress { phase: "compliance".into(), message: name.to_string(), fraction: f.min(0.99) });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Every test in order, for listing as "Not run".
+pub fn catalog() -> Vec<CatalogEntry> {
+    let mut r = Runner { env: None, opts: Options::default(), entries: vec![], results: vec![], emit: None, total: 0, done: 0 };
+    suite(&mut r);
+    r.entries
+}
+
+/// Run the whole suite against the device at `opts.address`.
+pub fn run(ctx: &Ctx, opts: &Options, emit: &dyn Fn(&TestResult)) -> Result<Report> {
+    if opts.address != 0xFD && opts.address > 63 {
+        return Err(DongleError::Other("address must be 0-63, or 0xFD for an unaddressed device".into()));
+    }
+    if opts.address == 0xFD && !opts.isolated_bus {
+        return Err(DongleError::Other("Testing an unaddressed device (broadcast) needs 'Isolated bus'".into()));
+    }
+    let total = catalog().len();
+    let env = Env { ctx, o: opts, bank0: None, random_values: vec![], cancelled: false };
+    let mut r = Runner { env: Some(env), opts: opts.clone(), entries: vec![], results: vec![], emit: Some(emit), total, done: 0 };
+    ctx.bus.note(&format!("Compliance run started (device {})", if opts.address == 0xFD { "unaddressed".to_string() } else { format!("A{}", opts.address) }));
+    suite(&mut r);
+    // Leave the device out of initialisation.
+    let _ = ctx.bus.send(24, dev::special(0x00, 0), false);
+    let env = r.env.take().unwrap();
+    let mut s = Summary::default();
+    for t in &r.results {
+        match t.status {
+            Status::Pass => s.pass += 1,
+            Status::Fail => s.fail += 1,
+            Status::Warn => s.warn += 1,
+            Status::Skip => s.skip += 1,
+            Status::Manual => s.manual += 1,
+            Status::Info => s.info += 1,
+        }
+    }
+    (ctx.progress)(Progress { phase: "compliance".into(), message: "Done".into(), fraction: 1.0 });
+    ctx.bus.note(&format!("Compliance run finished: {} pass, {} fail, {} warn", s.pass, s.fail, s.warn));
+    Ok(Report { address: opts.address, results: r.results, summary: s, random_values: env.random_values, cancelled: env.cancelled })
+}
+
+// ---------------------------------------------------------------------------
+// Reserved command tables (DiiA 103 test procedure)
+// ---------------------------------------------------------------------------
+
+/// Reserved device-command opcode ranges (inclusive) at instance byte 0xFE.
+const RESERVED_CMD: &[(u8, u8)] = &[(0x02, 0x0F), (0x12, 0x13), (0x21, 0x21), (0x25, 0x2F), (0x4A, 0x60), (0x62, 0x83), (0x85, 0x8D), (0x90, 0xFF)];
+/// Reserved special-command first bytes (address byte) with their second-byte ranges.
+const RESERVED_SPECIAL: &[(u8, u8, u8)] = &[
+    (0xC1, 0x0B, 0x1F),
+    (0xC1, 0x22, 0x2F),
+    (0xC1, 0x34, 0xFF),
+    (0xC3, 0x00, 0xFF),
+    (0xCB, 0x00, 0xFF),
+    (0xCD, 0x00, 0xFF),
+    (0xCF, 0x00, 0xFF),
+    (0xD1, 0x00, 0xFF),
+    (0xD3, 0x00, 0xFF),
+    (0xD5, 0x00, 0xFF),
+    (0xD7, 0x00, 0xFF),
+    (0xD9, 0x00, 0xFF),
+    (0xDB, 0x00, 0xFF),
+    (0xDD, 0x00, 0xFF),
+    (0xDF, 0x00, 0xFF),
+];
+const OPCODE_BYTES: [u8; 10] = [0, 1, 3, 5, 9, 17, 33, 65, 129, 255];
+
+fn reserved_opcodes(full: bool) -> Vec<u8> {
+    let mut v = vec![];
+    for &(a, b) in RESERVED_CMD {
+        if full {
+            v.extend(a..=b);
+        } else {
+            v.push(a);
+            v.push(b);
+            v.push(a + (b - a) / 2);
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+// ---------------------------------------------------------------------------
+// NIST SP 800-22 subset (same checks as the DiiA randomisation test)
+// ---------------------------------------------------------------------------
+
+fn erfc(x: f64) -> f64 {
+    // Numerical Recipes erfc (fractional error < 1.2e-7); plenty for p >= 0.01.
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let r = t
+        * (-z * z - 1.26551223
+            + t * (1.00002368
+                + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+            .exp();
+    if x >= 0.0 {
+        r
+    } else {
+        2.0 - r
+    }
+}
+
+fn ln_gamma(x: f64) -> f64 {
+    // Lanczos approximation.
+    const G: [f64; 6] = [76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5];
+    let mut y = x;
+    let tmp = x + 5.5 - (x + 0.5) * (x + 5.5).ln();
+    let mut ser = 1.000000000190015;
+    for g in G {
+        y += 1.0;
+        ser += g / y;
+    }
+    -tmp + (2.5066282746310005 * ser / x).ln()
+}
+
+fn igamc(a: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x < a + 1.0 {
+        let (mut term, mut sum, mut n) = (1.0 / a, 1.0 / a, a);
+        for _ in 0..1000 {
+            n += 1.0;
+            term *= x / n;
+            sum += term;
+            if term.abs() < sum.abs() * 1e-15 {
+                break;
+            }
+        }
+        return 1.0 - sum * (-x + a * x.ln() - ln_gamma(a)).exp();
+    }
+    let mut b = x + 1.0 - a;
+    let mut c = 1e300;
+    let mut d = 1.0 / b;
+    let mut h = d;
+    for i in 1..1000 {
+        let an = -(i as f64) * (i as f64 - a);
+        b += 2.0;
+        d = an * d + b;
+        if d.abs() < 1e-300 {
+            d = 1e-300;
+        }
+        c = b + an / c;
+        if c.abs() < 1e-300 {
+            c = 1e-300;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    (-x + a * x.ln() - ln_gamma(a)).exp() * h
+}
+
+fn bits_of(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| (0..24).rev().map(move |i| ((x >> i) & 1) as u8)).collect()
+}
+
+/// p-values of the NIST frequency, block-frequency (M=100) and runs tests.
+pub fn nist_p_values(vals: &[u32]) -> (f64, f64, f64) {
+    let b = bits_of(vals);
+    let n = b.len() as f64;
+    let s: i64 = b.iter().map(|&x| if x == 1 { 1 } else { -1 }).sum();
+    let freq = erfc((s.abs() as f64) / n.sqrt() / std::f64::consts::SQRT_2);
+    let m = 100usize;
+    let nb = b.len() / m;
+    let chi: f64 = (0..nb)
+        .map(|i| {
+            let pi = b[i * m..(i + 1) * m].iter().map(|&x| x as f64).sum::<f64>() / m as f64;
+            (pi - 0.5) * (pi - 0.5)
+        })
+        .sum::<f64>()
+        * 4.0
+        * m as f64;
+    let block = igamc(nb as f64 / 2.0, chi / 2.0);
+    let pi = b.iter().map(|&x| x as f64).sum::<f64>() / n;
+    let runs = if (pi - 0.5).abs() >= 2.0 / n.sqrt() {
+        0.0
+    } else {
+        let v = 1.0 + b.windows(2).filter(|w| w[0] != w[1]).count() as f64;
+        erfc((v - 2.0 * n * pi * (1.0 - pi)).abs() / (2.0 * (2.0 * n).sqrt() * pi * (1.0 - pi)))
+    };
+    (freq, block, runs)
+}
+
+// ---------------------------------------------------------------------------
+// The suite
+// ---------------------------------------------------------------------------
+
+const G_ID: &str = "Identity";
+const G_B0: &str = "Memory bank 0";
+const G_RST: &str = "Reset & defaults";
+const G_CFG: &str = "Configuration commands";
+const G_RSV: &str = "Reserved commands";
+const G_FRM: &str = "Frame size";
+const G_ADR: &str = "Addressing";
+const G_RND: &str = "Randomisation";
+const G_303: &str = "303 occupancy instance";
+const G_MAN: &str = "Bench checklist (not testable here)";
+
+fn hx(v: Option<u8>) -> String {
+    v.map_or("no answer".into(), |x| format!("0x{x:02X}"))
+}
+
+fn suite(r: &mut Runner) {
+    // ----------------------------------------------------------- Identity
+    r.t(m("ID-01", G_ID, "Device answers on its address", "103 addressing"), |e| {
+        let s = e.qdev(0x30)?;
+        match s {
+            Some(v) => pass(format!("QUERY DEVICE STATUS = 0x{v:02X}")),
+            None => fail("No answer to QUERY DEVICE STATUS. Wrong address, or device not powered/present."),
+        }
+    });
+    r.t(m("ID-02", G_ID, "QUERY VERSION NUMBER = 0x0C (103 ed2, v3.0)", "103 Table 19; DiiA preamble"), |e| {
+        let v = e.qdev(0x34)?;
+        match v {
+            Some(0x0C) => pass("0x0C"),
+            Some(0x08) => fail("0x08 = IEC 62386-103 ed1 (v2.0). DALI-2 certification today needs 0x0C."),
+            other => fail(format!("{} (expected 0x0C)", hx(other))),
+        }
+    });
+    r.t(m("ID-03", G_ID, "Number of instances ≥ 1", "103 QUERY NUMBER OF INSTANCES"), |e| match e.qdev(0x35)? {
+        Some(n) if n >= 1 => pass(format!("{n} instance(s)")),
+        other => fail(format!("{} (expected ≥ 1)", hx(other))),
+    });
+    r.t(m("ID-04", G_ID, "Instance 0 is type 3 (occupancy sensor)", "303 Table 8"), |e| {
+        let t = e.qi(0x80)?;
+        verdict(t == Some(3), "instanceType 3", format!("QUERY INSTANCE TYPE = {}", hx(t)))
+    });
+    r.t(m("ID-05", G_ID, "QUERY EXTENDED VERSION NUMBER (type 3) = 0x09 (303 Amd1, v2.1)", "303 Amd1; 103 0x47"), |e| {
+        e.dtr(0, 3)?;
+        let v = e.qdev(0x47)?;
+        match v {
+            Some(0x09) => pass("0x09"),
+            Some(0x08) => warn("0x08 = 303 ed1 (v2.0). Amendment 1 products must report 0x09 and implement the Amd1 commands."),
+            other => fail(format!("{} (expected 0x09)", hx(other))),
+        }
+    });
+    r.t(m("ID-06", G_ID, "QUERY DEVICE CAPABILITIES answers", "103 0x46"), |e| match e.qdev(0x46)? {
+        Some(v) => info(format!("0x{v:02X} (bit0 application controller, bit1 input device, bit2 …)")),
+        None => fail("No answer"),
+    });
+    r.t(m("ID-07", G_ID, "Operating mode is 0 (no manufacturer mode)", "103 operatingMode"), |e| {
+        let v = e.qdev(0x3E)?;
+        verdict(v == Some(0), "0", format!("QUERY OPERATING MODE = {}", hx(v)))
+    });
+    r.t(m("ID-08", G_ID, "Instance resolution is 1–255", "103 Table 20; 303 Table 8"), |e| {
+        let v = e.qi(0x81)?;
+        verdict(matches!(v, Some(x) if x >= 1), format!("resolution {}", hx(v)), format!("QUERY RESOLUTION = {}", hx(v)))
+    });
+    r.t(m("ID-09", G_ID, "Input value is one of 0x00, 0x55, 0xAA, 0xFF", "303 Table 9 (inputValue)"), |e| {
+        let v = e.qi(0x8C)?;
+        match v {
+            Some(0x00 | 0x55 | 0xAA | 0xFF) => pass(hx(v)),
+            other => fail(format!("QUERY INPUT VALUE = {}", hx(other))),
+        }
+    });
+
+    // ------------------------------------------------------- Memory bank 0
+    r.t(m("B0-01", G_B0, "Last accessible location is 0x1C (or 0x80–0xFE)", "103 §bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        match e.bank0_byte(0) {
+            Some(0x1C) => pass("0x1C"),
+            Some(v @ 0x80..=0xFE) => pass(format!("0x{v:02X}")),
+            Some(v) => fail(format!("0x{v:02X}. Bank 0 must report 0x1C (or 0x80–0xFE); 0x1A is the 103 ed1 layout.")),
+            None => fail("Bank 0 location 0 did not answer"),
+        }
+    });
+    r.t(m("B0-02", G_B0, "Location 0x1C is readable", "103 bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        let v = e.read_loc(0, 0x1C)?;
+        verdict(v.is_some(), format!("0x1C = {}", hx(v)), "Location 0x1C gives no answer. It is mandatory in 103 ed2.")
+    });
+    r.t(m("B0-03", G_B0, "0x15 (101 version) = 0x0C and 0x17 (103 version) = 0x0C", "103 bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        let (a, c) = (e.bank0_byte(0x15), e.bank0_byte(0x17));
+        verdict(a == Some(0x0C) && c == Some(0x0C), "both 0x0C", format!("0x15 = {}, 0x17 = {} (both must be 0x0C)", hx(a), hx(c)))
+    });
+    r.t(m("B0-04", G_B0, "0x16 (102 version) = 0xFF or 0x0C", "103 bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        let v = e.bank0_byte(0x16);
+        verdict(matches!(v, Some(0xFF | 0x0C)), hx(v), format!("0x16 = {}", hx(v)))
+    });
+    r.t(m("B0-05", G_B0, "0x18 in 1–64, 0x19 ≤ 64, 0x1A < 0x18", "103 bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        let (d, g, i) = (e.bank0_byte(0x18), e.bank0_byte(0x19), e.bank0_byte(0x1A));
+        let ok = matches!((d, g, i), (Some(d), Some(g), Some(i)) if (1..=64).contains(&d) && g <= 64 && i < d);
+        verdict(ok, format!("device units {}, gear units {}, index {}", hx(d), hx(g), hx(i)), format!("device units {}, gear units {}, index {}", hx(d), hx(g), hx(i)))
+    });
+    r.t(m("B0-06", G_B0, "0x1B (if present) is 192–255", "103 bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        match e.bank0_byte(0x1B) {
+            None => info("Not implemented (optional)"),
+            Some(v) if v >= 192 => pass(hx(Some(v))),
+            Some(v) => fail(format!("0x{v:02X}")),
+        }
+    });
+    r.t(m("B0-07", G_B0, "Location 0x01 does not answer", "103 bank 0; DiiA 6.1"), |e| {
+        let v = e.read_loc(0, 0x01)?;
+        verdict(v.is_none(), "No answer", format!("Location 0x01 answered {}", hx(v)))
+    });
+    r.t(m("B0-08", G_B0, "Locations 0x1D–0x7F and 0xFF do not answer", "103 bank 0; DiiA 6.1"), |e| {
+        e.read_bank0()?;
+        if matches!(e.bank0_byte(0), Some(0x80..=0xFE)) {
+            return info("Skipped: bank 0 is longer than 0x1C");
+        }
+        let mut bad = vec![];
+        for loc in (0x1Du8..=0x7F).chain([0xFF]) {
+            e.stop_check()?;
+            if let Some(v) = e.read_loc(0, loc)? {
+                bad.push(format!("0x{loc:02X}={v:02X}"));
+                if bad.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        verdict(bad.is_empty(), "No answers", format!("Answers where none are allowed: {}", bad.join(", ")))
+    });
+    r.t(m("B0-09", G_B0, "READ MEMORY LOCATION increments DTR0, leaves DTR1/DTR2", "103 READ MEMORY LOCATION"), |e| {
+        e.dtr(2, 0x55)?;
+        e.dtr(1, 0)?;
+        e.dtr(0, 0x05)?;
+        e.qdev(0x3C)?;
+        let d = e.dtrs()?;
+        verdict(d == [Some(6), Some(0), Some(0x55)], "DTR0 5→6, DTR1 0, DTR2 0x55", format!("DTR0/1/2 = {}, {}, {} (expected 0x06, 0x00, 0x55)", hx(d[0]), hx(d[1]), hx(d[2])))
+    });
+    r.t(m("B0-10", G_B0, "GTIN set; firmware/hardware version present", "DiiA product submission"), |e| {
+        e.read_bank0()?;
+        let g: Vec<Option<u8>> = (3..9).map(|i| e.bank0_byte(i)).collect();
+        let gtin_ok = g.iter().all(Option::is_some) && g.iter().any(|x| x != &Some(0));
+        let fw = (e.bank0_byte(9), e.bank0_byte(10));
+        let hw = (e.bank0_byte(0x13), e.bank0_byte(0x14));
+        let text = format!(
+            "GTIN {}; firmware {}.{}; hardware {}.{}",
+            g.iter().map(|x| x.map_or("??".into(), |v| format!("{v:02X}"))).collect::<String>(),
+            fw.0.map_or("?".into(), |v| v.to_string()),
+            fw.1.map_or("?".into(), |v| v.to_string()),
+            hw.0.map_or("?".into(), |v| v.to_string()),
+            hw.1.map_or("?".into(), |v| v.to_string())
+        );
+        if gtin_ok { info(text) } else { warn(format!("{text}. GTIN is empty. Each certified product needs a unique GTIN.")) }
+    });
+
+    // ----------------------------------------------------- Reset & defaults
+    r.t(m("RS-01", G_RST, "RESET is ignored when sent only once", "103 config command rule"), |e| {
+        e.dtr(0, 1)?;
+        e.bus().send(24, dev::cmd(e.addr(), DEVICE, 0x10), false)?;
+        e.wait(450)?;
+        let d0 = e.qdev(0x36)?;
+        verdict(d0 == Some(1), "DTR0 kept: single RESET ignored", format!("DTR0 = {} after a single RESET frame (should stay 0x01)", hx(d0)))
+    });
+    r.t(m("RS-02", G_RST, "Second config frame later than 100 ms is not accepted", "103 config command rule"), |e| {
+        e.dtr(0, 7)?;
+        e.bus().send(24, dev::cmd(e.addr(), DEVICE, 0x10), false)?;
+        e.wait(250)?;
+        e.bus().send(24, dev::cmd(e.addr(), DEVICE, 0x10), false)?;
+        e.wait(450)?;
+        let d0 = e.qdev(0x36)?;
+        verdict(d0 == Some(7), "Two RESET frames 250 ms apart ignored", format!("DTR0 = {}: RESET accepted although the frames were 250 ms apart (limit 100 ms)", hx(d0)))
+    });
+    r.t(m("RS-03", G_RST, "RESET and QUERY RESET STATE", "103 0x10 / 0x48"), |e| {
+        e.reset()?;
+        match e.qdev(0x48)? {
+            Some(_) => pass("resetState TRUE after RESET"),
+            None => fail("QUERY RESET STATE (0x48) gives no answer after RESET. In 103 ed2 resetState is computed from the variables; many DiiA tests rely on it."),
+        }
+    });
+    r.t(m("RS-04", G_RST, "resetState becomes FALSE after changing a variable, TRUE after RESET", "103 resetState"), |e| {
+        e.reset()?;
+        e.dtr(0, 5)?;
+        let a = e.reset_state()?;
+        e.reset()?;
+        let b = e.reset_state()?;
+        verdict(!a && b, "DTR0=5 → FALSE; RESET → TRUE", format!("after DTR0=5: {a}; after RESET: {b} (expected false, true)"))
+    });
+    r.t(m("RS-05", G_RST, "DTR0–DTR2 = 0 after RESET", "103 Table 19"), |e| {
+        e.dtr(1, 9)?;
+        e.dtr(2, 9)?;
+        e.reset()?;
+        let d = e.dtrs()?;
+        verdict(d == [Some(0); 3], "all 0", format!("DTR0/1/2 = {}, {}, {}", hx(d[0]), hx(d[1]), hx(d[2])))
+    });
+    r.t(m("RS-06", G_RST, "randomAddress = 0xFFFFFF after RESET", "103 Table 19"), |e| {
+        e.reset()?;
+        let v = e.random_address()?;
+        verdict(v == Some(0xFF_FFFF), "0xFFFFFF", format!("{}", v.map_or("no answer".into(), |x| format!("0x{x:06X}"))))
+    });
+    r.t(m("RS-07", G_RST, "deviceGroups = 0 and quiescent mode off after RESET", "103 Table 19"), |e| {
+        e.reset()?;
+        let g: Vec<_> = (0x41..=0x44).map(|op| e.qdev(op)).collect::<Result<_>>()?;
+        let q = e.yes(DEVICE, 0x40)?;
+        verdict(g.iter().all(|x| *x == Some(0)) && !q, "groups 0, quiescent off", format!("groups {:?}, quiescent {q}", g.iter().map(|x| hx(*x)).collect::<Vec<_>>()))
+    });
+    r.t(m("RS-08", G_RST, "Status after RESET: no errors, resetState bit set", "103 QUERY DEVICE STATUS"), |e| {
+        e.reset()?;
+        let Some(s) = e.qdev(0x30)? else { return fail("No answer to QUERY DEVICE STATUS") };
+        let rs = e.reset_state()?;
+        let mut p = vec![];
+        if s & 0x01 != 0 {
+            p.push("inputDeviceError set");
+        }
+        if s & 0x10 != 0 {
+            p.push("applicationControllerError set");
+        }
+        if (s & 0x40 != 0) != rs {
+            p.push("status bit 6 differs from QUERY RESET STATE");
+        }
+        verdict(p.is_empty(), format!("status 0x{s:02X}"), format!("status 0x{s:02X}: {}", p.join("; ")))
+    });
+    r.t(m("RS-09", G_RST, "Instance defaults after RESET: groups MASK, active, scheme 0", "103 Table 20"), |e| {
+        e.reset()?;
+        let g: Vec<_> = [0x88, 0x89, 0x8A].iter().map(|&op| e.qi(op)).collect::<Result<_>>()?;
+        let act = e.yes(0, 0x86)?;
+        let sch = e.qi(0x8B)?;
+        let mut p = vec![];
+        if !g.iter().all(|x| *x == Some(0xFF)) {
+            p.push(format!("instance groups {:?} (expected MASK)", g.iter().map(|x| hx(*x)).collect::<Vec<_>>()));
+        }
+        if !act {
+            p.push("instance not active".into());
+        }
+        if sch != Some(0) {
+            p.push(format!("eventScheme {} (expected 0)", hx(sch)));
+        }
+        verdict(p.is_empty(), "OK", p.join("; "))
+    });
+    r.t(m("RS-10", G_RST, "QUERY INSTANCE ERROR does not answer when there is no error", "103 0x82"), |e| {
+        e.reset()?;
+        let v = e.qi(0x82)?;
+        verdict(v.is_none(), "No answer", format!("answered {}: the query must stay silent unless an instance error is present", hx(v)))
+    });
+    r.t(m("RS-11", G_RST, "eventFilter = 0x000003 after RESET", "303 Table 9"), |e| {
+        e.reset()?;
+        let f = [e.qi(0x90)?, e.qi(0x91)?, e.qi(0x92)?];
+        verdict(f == [Some(3), Some(0), Some(0)], "0x03 (occupied + vacant)", format!("{}, {}, {} (expected 0x03, 0x00, 0x00)", hx(f[0]), hx(f[1]), hx(f[2])))
+    });
+    r.t(m("RS-12", G_RST, "eventPriority = 4 after RESET", "303 Table 9"), |e| {
+        e.reset()?;
+        let v = e.qi(0x84)?;
+        verdict(v == Some(4), "4", format!("{}", hx(v)))
+    });
+    r.t(m("RS-13", G_RST, "resolution = 2 (303 default)", "303 Table 8"), |e| {
+        let v = e.qi(0x81)?;
+        match v {
+            Some(2) => pass("2"),
+            Some(x) if x >= 1 => warn(format!("{x} (303 default is 2)")),
+            other => fail(hx(other)),
+        }
+    });
+    r.t(m("RS-14", G_RST, "tDeadtime = 2 (×50 ms) and tReport = 20 (×1 s) after RESET", "303 Table 8"), |e| {
+        e.reset()?;
+        let (d, rp) = (e.qi(0x2C)?, e.qi(0x2E)?);
+        match (d, rp) {
+            (Some(2), Some(20)) => pass("2 and 20"),
+            _ => warn(format!("deadtime {}, report {} (303 defaults: 0x02, 0x14)", hx(d), hx(rp))),
+        }
+    });
+    r.t(m("RS-15", G_RST, "Presence sensor: tHold is MASK", "303 Table 8 (hold timer: movement sensors only)"), |e| {
+        e.reset()?;
+        let v = e.qi(0x2D)?;
+        match v {
+            Some(0xFF) => pass("MASK (presence sensor)"),
+            None => warn("No answer. QUERY HOLD TIMER should answer MASK on a presence sensor."),
+            Some(x) => warn(format!("0x{x:02X}: a numeric hold timer means the device behaves as a movement sensor (303 state machine Fig. 4, event info bit 3 = 1)")),
+        }
+    });
+    r.t(m("RS-16", G_RST, "Factory-new: no short address, randomAddress 0xFFFFFF", "103 Table 19").iso(), |e| {
+        if !e.o.factory_new {
+            return info("Not run: tick 'Factory-new device' (address 0xFD) to check factory defaults");
+        }
+        let s = e.qdev(0x30)?;
+        let ra = e.random_address()?;
+        let ok = matches!(s, Some(v) if v & 0x04 != 0) && ra == Some(0xFF_FFFF);
+        verdict(ok, "shortAddress MASK, randomAddress 0xFFFFFF", format!("status {}, randomAddress {:?}", hx(s), ra.map(|x| format!("0x{x:06X}"))))
+    });
+
+    // ---------------------------------------------- Configuration commands
+    r.t(m("CF-01", G_CFG, "Config command sent once is ignored (SET EVENT PRIORITY)", "103 config command rule"), |e| {
+        e.reset()?;
+        e.dtr(0, 3)?;
+        e.bus().send(24, dev::cmd(e.addr(), 0, 0x61), false)?;
+        e.wait(120)?;
+        let v = e.qi(0x84)?;
+        verdict(v == Some(4), "priority stays 4", format!("priority became {}", hx(v)))
+    });
+    r.t(m("CF-02", G_CFG, "SET EVENT PRIORITY round trip (2–5)", "103 0x61 / 0x84"), |e| {
+        let mut bad = vec![];
+        for p in 2..=5u8 {
+            e.dtr(0, p)?;
+            e.cfg(0, 0x61)?;
+            let v = e.qi(0x84)?;
+            if v != Some(p) {
+                bad.push(format!("set {p} → {}", hx(v)));
+            }
+        }
+        e.reset()?;
+        verdict(bad.is_empty(), "2, 3, 4, 5 accepted", bad.join(", "))
+    });
+    r.t(m("CF-03", G_CFG, "SET EVENT FILTER round trip; bits 5–7 stay 0", "303 0x68 / 0x90–0x92"), |e| {
+        e.dtr(0, 0xFF)?;
+        e.dtr(1, 0)?;
+        e.dtr(2, 0)?;
+        e.cfg(0, 0x68)?;
+        let f = [e.qi(0x90)?, e.qi(0x91)?, e.qi(0x92)?];
+        e.reset()?;
+        match f[0] {
+            Some(v) if v & 0xE0 == 0 && v & 0x1F != 0 => pass(format!("0xFF stored as 0x{v:02X}")),
+            Some(v) if v & 0xE0 != 0 => fail(format!("Filter bits 5–7 read back set (0x{v:02X}). The filter is 000xxxxx.")),
+            other => fail(format!("filter byte 0 = {}", hx(other))),
+        }
+    });
+    r.t(m("CF-04", G_CFG, "DISABLE / ENABLE INSTANCE", "103 0x62 / 0x63 / 0x86"), |e| {
+        e.cfg(0, 0x63)?;
+        let off = e.yes(0, 0x86)?;
+        e.cfg(0, 0x62)?;
+        let on = e.yes(0, 0x86)?;
+        verdict(!off && on, "disabled → NO, enabled → YES", format!("after disable: {off}; after enable: {on}"))
+    });
+    r.t(m("CF-05", G_CFG, "SET EVENT SCHEME 0–4 round trip", "103 0x67 / 0x8B"), |e| {
+        let mut bad = vec![];
+        for s in 0..=4u8 {
+            e.dtr(0, s)?;
+            e.cfg(0, 0x67)?;
+            let v = e.qi(0x8B)?;
+            if v != Some(s) {
+                bad.push(format!("set {s} → {}", hx(v)));
+            }
+        }
+        e.reset()?;
+        verdict(bad.is_empty(), "0–4 accepted", bad.join(", "))
+    });
+    r.t(m("CF-06", G_CFG, "SET INSTANCE GROUP 0 round trip", "103 0x64 / 0x88"), |e| {
+        e.dtr(0, 5)?;
+        e.cfg(0, 0x64)?;
+        let v = e.qi(0x88)?;
+        e.reset()?;
+        verdict(v == Some(5), "5", format!("{}", hx(v)))
+    });
+    r.t(m("CF-07", G_CFG, "SET DEVICE GROUPS (add / remove)", "103 0x19–0x1C / 0x41–0x44"), |e| {
+        e.dtr(1, 0x01)?;
+        e.dtr(2, 0)?;
+        e.cfg(DEVICE, 0x19)?;
+        let a = e.qdev(0x41)?;
+        e.cfg(DEVICE, 0x1B)?;
+        let b = e.qdev(0x41)?;
+        verdict(a == Some(1) && b == Some(0), "group 0 added, removed", format!("after add {}, after remove {}", hx(a), hx(b)))
+    });
+    r.t(m("CF-08", G_CFG, "SET DEADTIME / SET REPORT TIMER round trip", "303 0x23 / 0x22"), |e| {
+        e.dtr(0, 6)?;
+        e.cfg(0, 0x23)?;
+        let d = e.qi(0x2C)?;
+        e.dtr(0, 30)?;
+        e.cfg(0, 0x22)?;
+        let rp = e.qi(0x2E)?;
+        e.reset()?;
+        verdict(d == Some(6) && rp == Some(30), "6 and 30", format!("deadtime {} (set 6), report {} (set 30)", hx(d), hx(rp)))
+    });
+    r.t(m("CF-09", G_CFG, "Presence sensor ignores SET HOLD TIMER (stays MASK)", "303 tHold"), |e| {
+        e.dtr(0, 100)?;
+        e.cfg(0, 0x21)?;
+        let v = e.qi(0x2D)?;
+        e.reset()?;
+        match v {
+            Some(0xFF) => pass("hold timer stays MASK"),
+            other => warn(format!("hold timer became {}", hx(other))),
+        }
+    });
+    r.t(m("CF-10", G_CFG, "Amd1: QUERY INSTANCE CAPABILITIES / DETECTION RANGE / SENSITIVITY", "303 Amd1 0x29, 0x2A, 0x2B"), |e| {
+        let c = e.qi(0x29)?;
+        let dr = e.qi(0x2A)?;
+        let se = e.qi(0x2B)?;
+        match c {
+            Some(v) => info(format!("capabilities 0x{v:02X}, detection range {}, sensitivity {}", hx(dr), hx(se))),
+            None => warn("QUERY INSTANCE CAPABILITIES (0x29) gives no answer. Required once the device reports extended version 0x09."),
+        }
+    });
+    r.t(m("CF-11", G_CFG, "Instance status answers (QUERY INSTANCE STATUS)", "103 0x83"), |e| {
+        let v = e.qi(0x83)?;
+        match v {
+            Some(s) => info(format!("0x{s:02X} (bit0 inputValue valid? bit1 instanceActive, see 103 Table)")),
+            None => fail("No answer"),
+        }
+    });
+
+    // ---------------------------------------------------- Reserved commands
+    r.t(m("RV-01", G_RSV, "Reserved device commands are ignored (quick sample)", "103 reserved commands; DiiA 6.x"), |e| {
+        e.reset()?;
+        let mut bad = vec![];
+        for op in reserved_opcodes(false) {
+            e.stop_check()?;
+            e.cfg(DEVICE, op)?;
+            if let Some(v) = e.qdev(op)? {
+                bad.push(format!("0x{op:02X} answered 0x{v:02X}"));
+            }
+            if !e.reset_state()? {
+                bad.push(format!("0x{op:02X} changed state"));
+                e.reset()?;
+            }
+            if bad.len() > 8 {
+                break;
+            }
+        }
+        verdict(bad.is_empty(), "No answer and no state change", bad.join("; "))
+    });
+    r.t(m("RV-02", G_RSV, "Reserved device commands: every opcode in the reserved ranges", "103 reserved commands; DiiA 6.x").slow(), |e| {
+        e.reset()?;
+        let mut bad = vec![];
+        let ops = reserved_opcodes(true);
+        for (n, op) in ops.iter().enumerate() {
+            e.stop_check()?;
+            e.cfg(DEVICE, *op)?;
+            if let Some(v) = e.qdev(*op)? {
+                bad.push(format!("0x{op:02X} answered 0x{v:02X}"));
+            }
+            if n % 8 == 7 || n + 1 == ops.len() {
+                if !e.reset_state()? {
+                    bad.push(format!("state changed in 0x{:02X}…0x{op:02X}", ops[n.saturating_sub(7)]));
+                    e.reset()?;
+                }
+            }
+            if bad.len() > 8 {
+                break;
+            }
+        }
+        verdict(bad.is_empty(), format!("{} opcodes, no answer, no state change", ops.len()), bad.join("; "))
+    });
+    r.t(m("RV-03", G_RSV, "Reserved special commands are ignored (sampled)", "103 reserved special commands").iso(), |e| {
+        e.reset()?;
+        let mut bad = vec![];
+        for &(a, lo, hi) in RESERVED_SPECIAL {
+            for b in [lo, lo + (hi - lo) / 2, hi] {
+                e.stop_check()?;
+                for c in [0u8, 1, 0x55, 0xFF] {
+                    e.bus().send(24, (a as u32) << 16 | (b as u32) << 8 | c as u32, false)?;
+                    e.bus().send(24, (a as u32) << 16 | (b as u32) << 8 | c as u32, true)?;
+                }
+                if !e.reset_state()? {
+                    bad.push(format!("0x{a:02X}{b:02X}xx changed state"));
+                    e.reset()?;
+                }
+            }
+            if bad.len() > 6 {
+                break;
+            }
+        }
+        let d = e.dtrs()?;
+        if d != [Some(0); 3] {
+            bad.push("DTRs changed".into());
+        }
+        verdict(bad.is_empty(), "No state change", bad.join("; "))
+    });
+    r.t(m("RV-04", G_RSV, "Reserved special commands: wider sweep (full DiiA sweep takes hours)", "103 reserved special commands").iso().slow(), |e| {
+        e.reset()?;
+        let mut bad = vec![];
+        'outer: for &(a, lo, hi) in RESERVED_SPECIAL {
+            for b in (lo..=hi).step_by(17).chain([hi]) {
+                e.stop_check()?;
+                for c in [OPCODE_BYTES[0], OPCODE_BYTES[4], OPCODE_BYTES[9]] {
+                    let v = (a as u32) << 16 | (b as u32) << 8 | c as u32;
+                    e.bus().send(24, v, true)?;
+                }
+                if b == hi || b.wrapping_sub(lo) % 51 == 0 {
+                    if !e.reset_state()? {
+                        bad.push(format!("state changed near 0x{a:02X}{b:02X}"));
+                        e.reset()?;
+                        if bad.len() > 6 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        verdict(bad.is_empty(), "No state change", bad.join("; "))
+    });
+
+    // ------------------------------------------------------------ Frame size
+    fn frame_test(e: &mut Env, bits: u8, value: u32, label: &str) -> Result<Out> {
+        e.reset()?;
+        e.dtr(0, 0)?;
+        let ans = e.bus().query(bits, value)?;
+        e.bus().send(bits, value, true)?;
+        e.wait(100)?;
+        let d = e.dtrs()?;
+        let rs = e.reset_state()?;
+        let mut p = vec![];
+        if ans.value().is_some() {
+            p.push(format!("answered the {label} frame"));
+        }
+        if d[0] != Some(0) {
+            p.push(format!("DTR0 changed to {}", hx(d[0])));
+        }
+        if !rs {
+            p.push("device left reset state".into());
+        }
+        verdict(p.is_empty(), "Ignored", p.join("; "))
+    }
+    r.t(m("FS-01", G_FRM, "16-bit frame is ignored (gear-style QUERY / DTR0)", "101 frame size; DiiA frame-size test"), |e| {
+        let a = e.addr();
+        let r1 = frame_test(e, 16, (a as u32) << 8 | 0x90, "16-bit QUERY STATUS")?;
+        if r1.0 != Status::Pass {
+            return Ok(r1);
+        }
+        frame_test(e, 16, 0xA3 << 8 | 0x5A, "16-bit DTR0")
+    });
+    r.t(m("FS-02", G_FRM, "20-bit frame is ignored", "101 frame size"), |e| {
+        let a = e.addr();
+        frame_test(e, 20, ((a as u32) << 12) | ((DEVICE as u32) << 4) | 0x6, "20-bit")
+    });
+    r.t(m("FS-03", G_FRM, "32-bit frame is ignored", "101 frame size"), |e| {
+        let a = e.addr();
+        frame_test(e, 32, (a as u32) << 24 | (DEVICE as u32) << 16 | 0x36 << 8, "32-bit")
+    });
+
+    // ------------------------------------------------------------ Addressing
+    r.t(m("AD-01", G_ADR, "INITIALISE needs two frames; one frame is ignored", "103 INITIALISE"), |e| {
+        if e.o.address == 0xFD {
+            return info("Not run for an unaddressed device");
+        }
+        e.sp(0x00, 0, false)?;
+        e.sp(0x01, e.short_arg(), false)?;
+        e.wait(150)?;
+        e.search(0xFF_FFFF)?;
+        let hit = e.sp_q(0x03, 0)?;
+        e.sp(0x00, 0, false)?;
+        verdict(!hit, "Single INITIALISE ignored", "Device took part in COMPARE after a single INITIALISE frame")
+    });
+    r.t(m("AD-02", G_ADR, "INITIALISE(own address): device answers COMPARE", "103 Table 25"), |e| {
+        if e.o.address == 0xFD {
+            return info("Not run for an unaddressed device");
+        }
+        e.sp(0x00, 0, false)?;
+        e.sp(0x01, e.short_arg(), true)?;
+        e.search(0xFF_FFFF)?;
+        let hit = e.sp_q(0x03, 0)?;
+        e.sp(0x00, 0, false)?;
+        verdict(hit, "Answered COMPARE (searchAddress 0xFFFFFF)", "No answer. INITIALISE with its own short address must select it. Note that firmware matching only (address<<1|1) fails here.")
+    });
+    r.t(m("AD-03", G_ADR, "INITIALISE(other address): device stays silent", "103 Table 25").iso(), |e| {
+        let other = if e.o.address == 0xFD { 0 } else { (e.o.address + 1) & 0x3F };
+        e.sp(0x00, 0, false)?;
+        e.sp(0x01, other, true)?;
+        e.search(0xFF_FFFF)?;
+        let hit = e.sp_q(0x03, 0)?;
+        e.sp(0x00, 0, false)?;
+        verdict(!hit, "No answer", format!("Device answered COMPARE after INITIALISE({other})"))
+    });
+    r.t(m("AD-04", G_ADR, "INITIALISE(0x7F): only unaddressed devices respond", "103 Table 25").iso(), |e| {
+        e.sp(0x00, 0, false)?;
+        e.sp(0x01, 0x7F, true)?;
+        e.search(0xFF_FFFF)?;
+        let hit = e.sp_q(0x03, 0)?;
+        e.sp(0x00, 0, false)?;
+        let unaddr = e.o.address == 0xFD;
+        verdict(hit == unaddr, if unaddr { "Unaddressed device answered" } else { "Addressed device stayed silent" }, format!("COMPARE answered: {hit} (expected {unaddr})"))
+    });
+    r.t(m("AD-05", G_ADR, "INITIALISE(0xFF): all devices respond", "103 Table 25").iso(), |e| {
+        e.sp(0x00, 0, false)?;
+        e.sp(0x01, 0xFF, true)?;
+        e.search(0xFF_FFFF)?;
+        let hit = e.sp_q(0x03, 0)?;
+        e.sp(0x00, 0, false)?;
+        verdict(hit, "Answered COMPARE", "No answer to COMPARE after INITIALISE(0xFF)")
+    });
+    r.t(m("AD-06", G_ADR, "RANDOMISE produces randomAddress in 0..0xFFFFFE", "103 RANDOMISE").iso(), |e| {
+        let init = if e.o.address == 0xFD { 0xFF } else { e.short_arg() };
+        e.sp(0x01, init, true)?;
+        e.sp(0x02, 0, true)?;
+        let a = e.random_address()?;
+        e.sp(0x00, 0, false)?;
+        match a {
+            Some(v) if v <= 0xFF_FFFE => pass(format!("0x{v:06X}")),
+            Some(v) => fail(format!("0x{v:06X} (0xFFFFFF is not allowed after RANDOMISE)")),
+            None => fail("randomAddress not readable"),
+        }
+    });
+    r.t(m("AD-07", G_ADR, "COMPARE binary search finds exactly the randomAddress", "103 COMPARE / SEARCHADDR").iso(), |e| {
+        let init = if e.o.address == 0xFD { 0xFF } else { e.short_arg() };
+        e.sp(0x01, init, true)?;
+        e.sp(0x02, 0, true)?;
+        let rd = e.random_address()?;
+        let found = e.find_random()?;
+        e.sp(0x00, 0, false)?;
+        verdict(rd.is_some() && rd == found, format!("0x{:06X}", found.unwrap_or(0)), format!("QUERY RANDOM ADDRESS {:?}, search found {:?}", rd.map(|x| format!("0x{x:06X}")), found.map(|x| format!("0x{x:06X}"))))
+    });
+    r.t(m("AD-08", G_ADR, "WITHDRAW removes the device from COMPARE", "103 WITHDRAW").iso(), |e| {
+        let init = if e.o.address == 0xFD { 0xFF } else { e.short_arg() };
+        e.sp(0x01, init, true)?;
+        e.sp(0x02, 0, true)?;
+        let Some(found) = e.find_random()? else {
+            e.sp(0x00, 0, false)?;
+            return fail("Device did not respond to COMPARE");
+        };
+        e.search(found)?;
+        e.sp(0x04, 0, false)?;
+        e.search(0xFF_FFFF)?;
+        let still = e.sp_q(0x03, 0)?;
+        e.sp(0x00, 0, false)?;
+        verdict(!still, "Silent after WITHDRAW", "Still answers COMPARE after WITHDRAW")
+    });
+    r.t(m("AD-09", G_ADR, "PROGRAM / VERIFY / QUERY SHORT ADDRESS (same address, non-destructive)", "103 PROGRAM SHORT ADDRESS").iso(), |e| {
+        if e.o.address == 0xFD {
+            return info("Not run for an unaddressed device (would assign an address)");
+        }
+        e.sp(0x01, e.short_arg(), true)?;
+        e.sp(0x02, 0, true)?;
+        let Some(found) = e.find_random()? else {
+            e.sp(0x00, 0, false)?;
+            return fail("Device did not respond to COMPARE");
+        };
+        e.search(found)?;
+        let q = e.bus().query(24, dev::special(0x0A, 0))?.value();
+        e.sp(0x08, e.short_arg(), false)?;
+        let v = e.sp_q(0x09, e.short_arg())?;
+        let wrong = e.sp_q(0x09, (e.short_arg() + 1) & 0x3F)?;
+        e.sp(0x00, 0, false)?;
+        let ok = q == Some(e.short_arg()) && v && !wrong;
+        verdict(ok, "QUERY SHORT ADDRESS and VERIFY consistent", format!("QUERY SHORT ADDRESS {}, VERIFY(own) {v}, VERIFY(other) {wrong}", hx(q)))
+    });
+
+    // --------------------------------------------------------- Randomisation
+    r.t(m("RN-01", G_RND, "RANDOMISE: range, duplicates, NIST frequency / block / runs", "DiiA 7.12; NIST SP 800-22").iso().slow(), |e| {
+        let n = e.o.random_samples.clamp(50, 1000) as usize;
+        let init = if e.o.address == 0xFD { 0xFF } else { e.short_arg() };
+        e.sp(0x01, init, true)?;
+        let mut vals = Vec::with_capacity(n);
+        for i in 0..n {
+            e.stop_check()?;
+            e.sp(0x02, 0, true)?;
+            match e.random_address()? {
+                Some(v) => vals.push(v),
+                None => {
+                    e.sp(0x00, 0, false)?;
+                    return fail(format!("randomAddress not readable at sample {i}"));
+                }
+            }
+            if i % 20 == 0 {
+                (e.ctx.progress)(Progress { phase: "compliance".into(), message: format!("Randomisation sample {i}/{n}"), fraction: 0.5 });
+            }
+        }
+        e.sp(0x00, 0, false)?;
+        e.random_values = vals.clone();
+        let oor = vals.iter().filter(|&&v| v > 0xFF_FFFE).count();
+        let mut sorted = vals.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let dups = vals.len() - sorted.len();
+        let (pf, pb, pr) = nist_p_values(&vals);
+        let mut p = vec![];
+        if oor > 0 {
+            p.push(format!("{oor} value(s) above 0xFFFFFE"));
+        }
+        if dups > 3 {
+            p.push(format!("{dups} duplicates (expected ≈{:.2})", (n * n) as f64 / 2.0 / 16_777_216.0));
+        }
+        for (name, pv) in [("frequency", pf), ("block frequency", pb), ("runs", pr)] {
+            if pv < 0.01 {
+                p.push(format!("NIST {name} p={pv:.4} (< 0.01)"));
+            }
+        }
+        let text = format!("{n} samples; p: frequency {pf:.3}, block {pb:.3}, runs {pr:.3}; duplicates {dups}");
+        if p.is_empty() {
+            if n < 400 { warn(format!("{text}. DiiA uses 400 samples; this is only an early check.")) } else { pass(text) }
+        } else {
+            fail(format!("{text}. {}", p.join("; ")))
+        }
+    });
+
+    // ------------------------------------------------- 303 behaviour checks
+    r.t(m("OC-01", G_303, "Instance type 3 queries answer (deadtime, report, hold)", "303 queries 0x2C–0x2E"), |e| {
+        let v = [e.qi(0x2C)?, e.qi(0x2D)?, e.qi(0x2E)?];
+        let missing: Vec<&str> = ["deadtime", "hold", "report"].iter().zip(v.iter()).filter(|(_, x)| x.is_none()).map(|(n, _)| *n).collect();
+        verdict(missing.is_empty(), format!("deadtime {}, hold {}, report {}", hx(v[0]), hx(v[1]), hx(v[2])), format!("No answer for: {}", missing.join(", ")))
+    });
+    r.t(m("OC-02", G_303, "QUERY CATCHING MOVEMENT is not YES on a presence sensor", "303 0x2F"), |e| {
+        let v = e.qi(0x2F)?;
+        match v {
+            None => pass("No answer / NO"),
+            Some(_) => warn("Answers YES: movement-sensor behaviour. Presence sensors report presence only."),
+        }
+    });
+
+    // ------------------------------------------------- Bench checklist
+    r.manual(m("MN-01", G_MAN, "Bus polarity independence", "101 §8"), "Connect the sensor with both polarities. It must work in both.");
+    r.manual(m("MN-02", G_MAN, "Receive thresholds and voltage range (9.5–22.5 V, 11.5 V high)", "101 §8"), "Test with a variable DALI supply and a signal generator, ProbitLab2 or a scope.");
+    r.manual(m("MN-03", G_MAN, "Current draw ≤ declared, overshoot ≤ 22.5 nC", "101 §8; 103 §8"), "Measure bus current in idle and transmitting, plus transmit charge, on the bench.");
+    r.manual(m("MN-04", G_MAN, "Transmit timing: half-bit 400–433.3 µs, double 800–866.7 µs, rise/fall 3–25 µs", "101 §8 (multi-master)"), "Capture the sensor's event frames on a scope (≥ 50 frames). Daliscope can trigger events, but cannot measure edges.");
+    r.manual(m("MN-05", G_MAN, "Receive tolerance and bus-fault recovery (40 ms interruptions)", "101 §8; DiiA timing tests"), "Needs a frame generator with controlled edge timing (ProbitLab2).");
+    r.manual(m("MN-06", G_MAN, "Receiver ready ≤ 450 ms after power-up (1.2 s if bus-powered)", "103 start-up"), "Power-cycle the bus and send QUERY DEVICE STATUS repeatedly; note the first answer time.");
+    r.manual(m("MN-07", G_MAN, "Settings survive a power cycle (event filter, priority, scheme, groups, short address), saved ≤ 30 s", "103 persistence"), "Change settings, wait 30 s, cut bus power, then re-run RS-09 … RS-12 style reads without RESET.");
+    r.manual(m("MN-08", G_MAN, "Power-cycle notification (events after power-up when enabled)", "103 powerCycleNotification"), "Enable it (command 0x1F), power-cycle, and watch the Monitor for the power-cycle event.");
+    r.manual(m("MN-09", G_MAN, "Events: occupied / vacant event, repeat, priority, deadtime, report timer behaviour", "303 state machine (presence)"), "Walk in front of the sensor and watch the Monitor: occupied event on entry, repeat every tReport while occupied, vacant event when the area is empty.");
+    r.manual(m("MN-10", G_MAN, "IDENTIFY DEVICE visible indication", "103 IDENTIFY"), "Send IDENTIFY DEVICE from the Devices tab; the sensor must show an indication (e.g. LED), and stop after 10 s or on the next command.");
+    r.manual(m("MN-11", G_MAN, "63-bit (oversize) frame is ignored", "DiiA frame-size test"), "The USB interface cannot generate a 63-bit frame; use ProbitLab2.");
+    r.manual(m("MN-12", G_MAN, "Product data: unique GTIN, hardware/firmware version, datasheet and DiiA submission form", "DiiA product submission guide"), "Process item, not a bus test.");
+}

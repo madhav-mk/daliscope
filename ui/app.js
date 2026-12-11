@@ -1312,6 +1312,155 @@ async function refreshPorts() {
   const sel = $('#s-port');
   if (document.activeElement !== sel && document.activeElement !== $('#s-port-manual')) fillSettings();
 }
+/* ------------------------------------------------------------
+   Compliance (IEC 62386-103 / -303 bench pre-check)
+   ------------------------------------------------------------ */
+
+const CMP = { catalog: [], results: new Map(), report: null, running: false };
+const STATUS_LABEL = { pass: 'Pass', fail: 'Fail', warn: 'Warn', skip: 'Skipped', manual: 'Manual', info: 'Info', notrun: 'Not run' };
+
+function cmpFillAddresses() {
+  const sel = $('#cmp-addr');
+  const keep = sel.value;
+  const known = (S.dev.devices || []).map((d) => d.address).filter((a) => a != null);
+  const opts = [];
+  for (let a = 0; a < 64; a++) opts.push(`<option value="${a}">A${a}${known.includes(a) ? ' (seen)' : ''}</option>`);
+  opts.push('<option value="253">Unaddressed (broadcast)</option>');
+  sel.innerHTML = opts.join('');
+  sel.value = keep || String(known[0] ?? 0);
+}
+
+function cmpRender() {
+  const body = $('#cmp-body');
+  let group = '';
+  const rows = [];
+  for (const t of CMP.catalog) {
+    if (t.group !== group) {
+      group = t.group;
+      rows.push(`<tr class="group"><td colspan="5">${esc(group)}</td></tr>`);
+    }
+    const r = CMP.results.get(t.id);
+    const st = r ? r.status : (t.manual ? 'manual' : 'notrun');
+    const detail = r ? r.detail : (t.manual ? '' : (t.needs_isolated ? 'Needs isolated bus' : t.slow ? 'Slow test' : ''));
+    rows.push(`<tr class="${st === 'fail' ? 'cmp-fail' : ''}"><td class="id">${esc(t.id)}</td><td>${esc(t.name)}</td><td class="ref">${esc(t.clause)}</td><td><span class="cmp-st ${st}">${STATUS_LABEL[st]}</span></td><td class="detail">${esc(detail)}</td></tr>`);
+  }
+  body.innerHTML = rows.join('');
+  const vals = [...CMP.results.values()];
+  const n = (s) => vals.filter((r) => r.status === s).length;
+  $('#cmp-summary').innerHTML = vals.length
+    ? ['pass', 'fail', 'warn', 'skip', 'manual', 'info'].map((s) => `<span class="cmp-st ${s}">${n(s)} ${STATUS_LABEL[s]}</span>`).join('')
+    : '';
+}
+
+async function cmpInit() {
+  try { CMP.catalog = await invoke('compliance_catalog'); } catch (e) { toast('Compliance', err(e), 'err'); return; }
+  cmpFillAddresses();
+  cmpRender();
+}
+
+function cmpOptions() {
+  const address = parseInt($('#cmp-addr').value, 10);
+  return {
+    address,
+    factory_new: $('#cmp-factory').checked,
+    isolated_bus: $('#cmp-iso').checked || address === 253,
+    include_slow: $('#cmp-slow').checked,
+    random_samples: Math.max(50, Math.min(1000, parseInt($('#cmp-samples').value, 10) || 400)),
+  };
+}
+
+function cmpSetRunning(on) {
+  CMP.running = on;
+  $('#cmp-run').disabled = on || !(S.conn && S.conn.state === 'connected');
+  $('#cmp-cancel').classList.toggle('hidden', !on);
+  $('#cmp-barwrap').classList.toggle('hidden', !on);
+  if (!on) $('#cmp-progress').textContent = '';
+}
+
+$('#cmp-run').addEventListener('click', async () => {
+  if (CMP.running) return;
+  const options = cmpOptions();
+  if (options.address === 253) {
+    const ok = await promptDialog({ title: 'Test an unaddressed device?', text: 'Broadcast commands will reach every device on the bus. Make sure only the device under test is connected.', input: false, ok: 'Run' });
+    if (!ok) return;
+    $('#cmp-iso').checked = true;
+  }
+  CMP.results = new Map();
+  CMP.report = null;
+  cmpRender();
+  cmpSetRunning(true);
+  try {
+    CMP.report = await invoke('run_compliance', { options });
+    for (const r of CMP.report.results) CMP.results.set(r.id, r);
+    cmpRender();
+    const s = CMP.report.summary;
+    toast(CMP.report.cancelled ? 'Compliance run cancelled' : 'Compliance run finished', `${s.pass} pass, ${s.fail} fail, ${s.warn} warn`, s.fail ? 'warn' : '');
+    $('#cmp-export').disabled = false;
+    $('#cmp-export-rnd').disabled = !CMP.report.random_values.length;
+  } catch (e) {
+    toast('Compliance run failed', err(e), 'err');
+  }
+  cmpSetRunning(false);
+});
+$('#cmp-cancel').addEventListener('click', () => invoke('cancel_job'));
+
+listen('compliance://result', (e) => {
+  CMP.results.set(e.payload.id, e.payload);
+  if (!CMP.rafPending) {
+    CMP.rafPending = true;
+    requestAnimationFrame(() => { CMP.rafPending = false; cmpRender(); });
+  }
+});
+listen('job://progress', (e) => {
+  if (e.payload.job !== 'compliance') return;
+  const p = e.payload.progress;
+  $('#cmp-progress').textContent = p.message || '';
+  $('#cmp-bar').style.width = Math.round((p.fraction || 0) * 100) + '%';
+});
+
+function cmpReportText(kind) {
+  const rep = CMP.report;
+  const rows = rep.results;
+  if (kind === 'csv') {
+    const q = (s) => '"' + String(s ?? '').replace(/"/g, '""') + '"';
+    return 'id,group,name,reference,status,detail,duration_ms\n' + rows.map((r) => [r.id, r.group, r.name, r.clause, r.status, r.detail, r.duration_ms].map(q).join(',')).join('\n') + '\n';
+  }
+  if (kind === 'json') return JSON.stringify(rep, null, 2);
+  const s = rep.summary;
+  let md = `# Daliscope compliance report\n\nDevice: ${rep.address === 253 ? 'unaddressed' : 'A' + rep.address}  \nDate: ${new Date().toISOString()}  \nResult: ${s.pass} pass, ${s.fail} fail, ${s.warn} warn, ${s.skip} skipped, ${s.manual} manual\n\nBench pre-check only; not a DiiA certification.\n`;
+  let g = '';
+  for (const r of rows) {
+    if (r.group !== g) { g = r.group; md += `\n## ${g}\n\n| ID | Test | Reference | Result | Detail |\n|---|---|---|---|---|\n`; }
+    md += `| ${r.id} | ${r.name} | ${r.clause} | ${r.status} | ${String(r.detail).replace(/\|/g, '\\|')} |\n`;
+  }
+  return md;
+}
+
+$('#cmp-export').addEventListener('click', async () => {
+  if (!CMP.report) return;
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  let path;
+  try {
+    path = await invoke('plugin:dialog|save', { options: { defaultPath: `dali-compliance-${stamp}.md`, filters: [{ name: 'Markdown', extensions: ['md'] }, { name: 'CSV', extensions: ['csv'] }, { name: 'JSON', extensions: ['json'] }] } });
+  } catch (e) { toast('Export', err(e), 'err'); return; }
+  if (!path) return;
+  const ext = path.toLowerCase().split('.').pop();
+  await call('save_text', { path, text: cmpReportText(ext === 'csv' ? 'csv' : ext === 'json' ? 'json' : 'md') });
+  toast('Exported', path);
+});
+$('#cmp-export-rnd').addEventListener('click', async () => {
+  if (!CMP.report || !CMP.report.random_values.length) return;
+  let path;
+  try {
+    path = await invoke('plugin:dialog|save', { options: { defaultPath: 'dali-random-values.txt', filters: [{ name: 'Text', extensions: ['txt'] }] } });
+  } catch (e) { toast('Export', err(e), 'err'); return; }
+  if (!path) return;
+  await call('save_text', { path, text: CMP.report.random_values.map((v) => '0x' + v.toString(16).toUpperCase().padStart(6, '0')).join('\n') + '\n' });
+  toast('Exported', `${CMP.report.random_values.length} values to ${path}`);
+});
+$$('.tab').forEach((t) => t.addEventListener('click', () => { if (t.dataset.view === 'compliance') { cmpFillAddresses(); cmpSetRunning(CMP.running); } }));
+cmpInit();
+
 setInterval(() => { if ($('#view-settings').classList.contains('active')) refreshPorts(); }, 2000);
 
 $('#s-auto').addEventListener('change', (e) => saveConfig({ ...S.config, paused: !e.target.checked }));
