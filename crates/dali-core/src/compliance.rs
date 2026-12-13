@@ -224,6 +224,24 @@ impl Env<'_> {
     fn reset_state(&self) -> Result<bool> {
         self.yes(DEVICE, 0x48)
     }
+    /// Snapshot of every writable variable we can read back. Used to prove that a
+    /// command was ignored even when the device does not implement QUERY RESET STATE.
+    fn fingerprint(&self) -> Result<Vec<(&'static str, Option<u8>)>> {
+        let mut v = vec![];
+        for (n, op) in [("DTR0", 0x36), ("DTR1", 0x37), ("DTR2", 0x38), ("randomAddress H", 0x39), ("randomAddress M", 0x3A), ("randomAddress L", 0x3B), ("operatingMode", 0x3E), ("groups 0-7", 0x41), ("groups 8-15", 0x42), ("quiescent", 0x40)] {
+            v.push((n, self.qdev(op)?));
+        }
+        for (n, op) in [("instance groups", 0x88), ("eventScheme", 0x8B), ("eventPriority", 0x84), ("eventFilter", 0x90), ("instance active", 0x86), ("tDeadtime", 0x2C), ("tHold", 0x2D), ("tReport", 0x2E)] {
+            v.push((n, self.qi(op)?));
+        }
+        Ok(v)
+    }
+    /// Names of the variables that differ from `base` (None = identical).
+    fn diff(&self, base: &[(&'static str, Option<u8>)]) -> Result<Option<String>> {
+        let now = self.fingerprint()?;
+        let d: Vec<String> = base.iter().zip(now.iter()).filter(|(a, b)| a.1 != b.1).map(|(a, b)| format!("{} {}→{}", a.0, hx(a.1), hx(b.1))).collect();
+        Ok(if d.is_empty() { None } else { Some(d.join(", ")) })
+    }
     fn dtrs(&self) -> Result<[Option<u8>; 3]> {
         Ok([self.qdev(0x36)?, self.qdev(0x37)?, self.qdev(0x38)?])
     }
@@ -1151,6 +1169,7 @@ fn suite(r: &mut Runner) {
     // ---------------------------------------------------- Reserved commands
     r.t(m("RV-01", G_RSV, "Reserved device commands are ignored (quick sample)", "103 reserved commands; DiiA 6.x"), |e| {
         e.reset()?;
+        let mut base = e.fingerprint()?;
         let mut bad = vec![];
         for op in reserved_opcodes(false) {
             e.stop_check()?;
@@ -1158,9 +1177,9 @@ fn suite(r: &mut Runner) {
             if let Some(v) = e.qdev(op)? {
                 bad.push(format!("0x{op:02X} answered 0x{v:02X}"));
             }
-            if !e.reset_state()? {
-                bad.push(format!("0x{op:02X} changed state"));
-                e.reset()?;
+            if let Some(d) = e.diff(&base)? {
+                bad.push(format!("0x{op:02X} changed {d}"));
+                base = e.fingerprint()?;
             }
             if bad.len() > 8 {
                 break;
@@ -1170,6 +1189,7 @@ fn suite(r: &mut Runner) {
     });
     r.t(m("RV-02", G_RSV, "Reserved device commands: every opcode in the reserved ranges", "103 reserved commands; DiiA 6.x").slow(), |e| {
         e.reset()?;
+        let mut base = e.fingerprint()?;
         let mut bad = vec![];
         let ops = reserved_opcodes(true);
         for (n, op) in ops.iter().enumerate() {
@@ -1179,9 +1199,9 @@ fn suite(r: &mut Runner) {
                 bad.push(format!("0x{op:02X} answered 0x{v:02X}"));
             }
             if n % 8 == 7 || n + 1 == ops.len() {
-                if !e.reset_state()? {
-                    bad.push(format!("state changed in 0x{:02X}…0x{op:02X}", ops[n.saturating_sub(7)]));
-                    e.reset()?;
+                if let Some(d) = e.diff(&base)? {
+                    bad.push(format!("changed in 0x{:02X}…0x{op:02X}: {d}", ops[n.saturating_sub(7)]));
+                    base = e.fingerprint()?;
                 }
             }
             if bad.len() > 8 {
@@ -1192,6 +1212,7 @@ fn suite(r: &mut Runner) {
     });
     r.t(m("RV-03", G_RSV, "Reserved special commands are ignored (sampled)", "103 reserved special commands").iso(), |e| {
         e.reset()?;
+        let mut base = e.fingerprint()?;
         let mut bad = vec![];
         for &(a, lo, hi) in RESERVED_SPECIAL {
             for b in [lo, lo + (hi - lo) / 2, hi] {
@@ -1200,23 +1221,20 @@ fn suite(r: &mut Runner) {
                     e.bus().send(24, (a as u32) << 16 | (b as u32) << 8 | c as u32, false)?;
                     e.bus().send(24, (a as u32) << 16 | (b as u32) << 8 | c as u32, true)?;
                 }
-                if !e.reset_state()? {
-                    bad.push(format!("0x{a:02X}{b:02X}xx changed state"));
-                    e.reset()?;
+                if let Some(d) = e.diff(&base)? {
+                    bad.push(format!("0x{a:02X}{b:02X}xx changed {d}"));
+                    base = e.fingerprint()?;
                 }
             }
             if bad.len() > 6 {
                 break;
             }
         }
-        let d = e.dtrs()?;
-        if d != [Some(0); 3] {
-            bad.push("DTRs changed".into());
-        }
         verdict(bad.is_empty(), "No state change", bad.join("; "))
     });
     r.t(m("RV-04", G_RSV, "Reserved special commands: wider sweep (full DiiA sweep takes hours)", "103 reserved special commands").iso().slow(), |e| {
         e.reset()?;
+        let mut base = e.fingerprint()?;
         let mut bad = vec![];
         'outer: for &(a, lo, hi) in RESERVED_SPECIAL {
             for b in (lo..=hi).step_by(17).chain([hi]) {
@@ -1226,9 +1244,9 @@ fn suite(r: &mut Runner) {
                     e.bus().send(24, v, true)?;
                 }
                 if b == hi || b.wrapping_sub(lo) % 51 == 0 {
-                    if !e.reset_state()? {
-                        bad.push(format!("state changed near 0x{a:02X}{b:02X}"));
-                        e.reset()?;
+                    if let Some(d) = e.diff(&base)? {
+                        bad.push(format!("changed near 0x{a:02X}{b:02X}: {d}"));
+                        base = e.fingerprint()?;
                         if bad.len() > 6 {
                             break 'outer;
                         }
@@ -1241,22 +1259,17 @@ fn suite(r: &mut Runner) {
 
     // ------------------------------------------------------------ Frame size
     fn frame_test(e: &mut Env, bits: u8, value: u32, label: &str) -> Result<Out> {
-        e.reset()?;
         e.dtr(0, 0)?;
+        let base = e.fingerprint()?;
         let ans = e.bus().query(bits, value)?;
         e.bus().send(bits, value, true)?;
         e.wait(100)?;
-        let d = e.dtrs()?;
-        let rs = e.reset_state()?;
         let mut p = vec![];
         if ans.value().is_some() {
             p.push(format!("answered the {label} frame"));
         }
-        if d[0] != Some(0) {
-            p.push(format!("DTR0 changed to {}", hx(d[0])));
-        }
-        if !rs {
-            p.push("device left reset state".into());
+        if let Some(d) = e.diff(&base)? {
+            p.push(format!("changed {d}"));
         }
         verdict(p.is_empty(), "Ignored", p.join("; "))
     }
