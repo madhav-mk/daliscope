@@ -13,8 +13,23 @@ fn main() {
     let addr = std::env::args().nth(1).expect("usage: scope_probe <scope-ip | mock>");
     let mut s = scope::open(&addr).expect("connect");
     println!("IDN: {}", s.query("*IDN?").unwrap());
-    scope::configure(s.as_mut()).expect("configure");
-    for q in ["C1:VDIV?", "C1:OFST?", "TDIV?", "TRDL?", "SARA?", "SANU? C1", "TRMD?", "SAST?"] {
+    if let Err(e) = scope::configure(s.as_mut()) {
+        println!("configure failed: {e}");
+        println!("--- trigger-level experiment (does the scope ever change the level?) ---");
+        for v in [0.0, 1.0, 2.0, 5.0, 8.0, 12.0, -2.0] {
+            let _ = s.cmd(&format!("C1:TRLV {v}V"));
+            std::thread::sleep(Duration::from_millis(400));
+            println!("set {v:>5} V -> {}", s.query("C1:TRLV?").unwrap_or_default());
+        }
+        for q in ["CMR?", "DDR?", "EXR?", "*ESR?", "TRMD?", "TRCP?", "TRPA?"] {
+            println!("{q:8} -> {}", s.query(q).unwrap_or_else(|e| format!("error: {e}")));
+        }
+        for q in ["C1:TRLV?", "TRSE?", "C1:TRSL?", "C1:ATTN?", "C1:VDIV?", "C1:OFST?", "C1:CPL?"] {
+            println!("{q:10} -> {}", s.query(q).unwrap_or_else(|e| format!("error: {e}")));
+        }
+        return;
+    }
+    for q in ["C1:TRLV?", "TRSE?", "C1:TRSL?", "C1:ATTN?", "C1:VDIV?", "C1:OFST?", "C1:CPL?", "TDIV?", "TRDL?", "SARA?", "SANU? C1", "TRMD?", "SAST?"] {
         println!("{q:10} -> {}", s.query(q).unwrap_or_else(|e| format!("error: {e}")));
     }
     scope::arm(s.as_mut()).expect("arm");

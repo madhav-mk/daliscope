@@ -166,14 +166,40 @@ pub fn configure(i: &mut dyn Instrument) -> Result<()> {
         "TRDL 0S",
         "MSIZ 14M",
         "TRSE EDGE,SR,C1,HT,OFF",
-        "C1:TRLV 8V",
         "C1:TRSL NEG",
         "WFSU SP,1,NP,0,FP,0",
     ] {
         i.cmd(c)?;
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(if c.starts_with("TRSE") { 250 } else { 60 }));
     }
+    set_trigger_level(i, 8.0)?;
     Ok(())
+}
+
+/// Set the CH1 trigger level (in bus volts) and verify it by reading it back.
+/// Siglent scopes take the level in *input* volts and report it multiplied by the
+/// probe attenuation (a 10x probe: sending 0.8 reads back 8 V), so the value sent
+/// is `volts / attenuation`. Falls back to unscaled variants if the readback disagrees.
+pub fn set_trigger_level(i: &mut dyn Instrument, volts: f64) -> Result<f64> {
+    let attn = parse_num(&i.query("C1:ATTN?")?).filter(|a| *a >= 0.1 && *a <= 10000.0).unwrap_or(1.0);
+    let scaled = volts / attn;
+    let variants = [
+        format!("C1:TRLV {scaled}V"),
+        format!("C1:TRLV {scaled}"),
+        format!("C1:TRLV {volts}V"),
+        format!("C1:TRIG_LEVEL {scaled}V"),
+    ];
+    let mut seen = vec![];
+    for v in &variants {
+        i.cmd(v)?;
+        std::thread::sleep(Duration::from_millis(200));
+        let r = i.query("C1:TRLV?")?;
+        match parse_num(&r) {
+            Some(x) if (x - volts).abs() < 0.6 => return Ok(x),
+            _ => seen.push(format!("'{v}' -> '{r}'")),
+        }
+    }
+    Err(err(format!("scope would not take trigger level {volts} V: {}", seen.join("; "))))
 }
 
 pub fn arm(i: &mut dyn Instrument) -> Result<()> {
@@ -490,6 +516,7 @@ impl Instrument for MockScope {
             "C1:OFST?" => "C1:OFST 0.00E+00V".into(),
             "TDIV?" => "TDIV 5.00E-03S".into(),
             "TRDL?" => "TRDL 0.00E+00S".into(),
+            "C1:TRLV?" => "C1:TRLV 8.00E+00V".into(),
             "SARA?" => "SARA 2.00E+07Sa/s".into(),
             _ => String::new(),
         })
