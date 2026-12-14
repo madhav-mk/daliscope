@@ -54,7 +54,10 @@ pub struct Packet {
 
 impl Packet {
     pub fn new(cmd: u8, data: impl Into<Vec<u8>>) -> Self {
-        Self { cmd, data: data.into() }
+        Self {
+            cmd,
+            data: data.into(),
+        }
     }
 
     pub fn checksum(cmd: u8, data: &[u8]) -> u8 {
@@ -186,13 +189,25 @@ pub struct TxMode {
 
 impl TxMode {
     pub const fn plain() -> Self {
-        Self { send_twice: false, wait_response: false, priority: 3 }
+        Self {
+            send_twice: false,
+            wait_response: false,
+            priority: 3,
+        }
     }
     pub const fn query() -> Self {
-        Self { send_twice: false, wait_response: true, priority: 3 }
+        Self {
+            send_twice: false,
+            wait_response: true,
+            priority: 3,
+        }
     }
     pub const fn twice() -> Self {
-        Self { send_twice: true, wait_response: false, priority: 3 }
+        Self {
+            send_twice: true,
+            wait_response: false,
+            priority: 3,
+        }
     }
     pub fn byte(&self) -> u8 {
         let mut b = self.priority.clamp(1, 5);
@@ -216,11 +231,20 @@ pub fn add_frame(line: u8, bits: u8, value: u32, mode: TxMode) -> Packet {
         ),
         24 => Packet::new(
             cmd::ADD_FRAME_24,
-            vec![line, mode.byte(), (value >> 16) as u8, (value >> 8) as u8, value as u8],
+            vec![
+                line,
+                mode.byte(),
+                (value >> 16) as u8,
+                (value >> 8) as u8,
+                value as u8,
+            ],
         ),
         _ => {
             let v = value.to_be_bytes();
-            Packet::new(cmd::ADD_FRAME, vec![line, bits, mode.byte(), v[0], v[1], v[2], v[3]])
+            Packet::new(
+                cmd::ADD_FRAME,
+                vec![line, bits, mode.byte(), v[0], v[1], v[2], v[3]],
+            )
         }
     }
 }
@@ -351,7 +375,11 @@ pub struct Settings {
 
 impl Settings {
     pub fn parse(d: &[u8]) -> Option<Self> {
-        (d.len() >= 3).then(|| Self { mode: d[0], event_filter: d[1], hardware: d[2] })
+        (d.len() >= 3).then(|| Self {
+            mode: d[0],
+            event_filter: d[1],
+            hardware: d[2],
+        })
     }
     pub fn bytes(&self) -> [u8; 3] {
         [self.mode, self.event_filter, self.hardware]

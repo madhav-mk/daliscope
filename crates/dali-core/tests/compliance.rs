@@ -24,7 +24,11 @@ fn start(sim: Sim) -> (Dongle, crossbeam_channel::Receiver<DongleEvent>) {
 fn run(sim: Sim, opts: Options) -> compliance::Report {
     let (d, _rx) = start(sim);
     let cancel = AtomicBool::new(false);
-    let ctx = Ctx { bus: &d, cancel: &cancel, progress: &|_| {} };
+    let ctx = Ctx {
+        bus: &d,
+        cancel: &cancel,
+        progress: &|_| {},
+    };
     let rep = compliance::run(&ctx, &opts, &|_| {}).unwrap();
     d.shutdown();
     rep
@@ -60,8 +64,22 @@ fn nist_helpers_behave() {
 
 #[test]
 fn reference_sensor_passes() {
-    let rep = run(Sim::reference(Some(5), false), Options { address: 5, isolated_bus: true, include_slow: true, random_samples: 100, ..Default::default() });
-    let bad: Vec<_> = rep.results.iter().filter(|r| r.status == Status::Fail).map(|r| format!("{}: {}", r.id, r.detail)).collect();
+    let rep = run(
+        Sim::reference(Some(5), false),
+        Options {
+            address: 5,
+            isolated_bus: true,
+            include_slow: true,
+            random_samples: 100,
+            ..Default::default()
+        },
+    );
+    let bad: Vec<_> = rep
+        .results
+        .iter()
+        .filter(|r| r.status == Status::Fail)
+        .map(|r| format!("{}: {}", r.id, r.detail))
+        .collect();
     assert!(bad.is_empty(), "{bad:#?}");
     assert_eq!(rep.random_values.len(), 100);
     assert!(rep.summary.pass > 40, "{:?}", rep.summary);
@@ -69,7 +87,13 @@ fn reference_sensor_passes() {
 
 #[test]
 fn legacy_sensor_fails_known_gaps() {
-    let rep = run(Sim::demo(), Options { address: 0, ..Default::default() });
+    let rep = run(
+        Sim::demo(),
+        Options {
+            address: 0,
+            ..Default::default()
+        },
+    );
     let st = |id: &str| rep.results.iter().find(|r| r.id == id).map(|r| r.status);
     assert_eq!(st("ID-02"), Some(Status::Fail), "version 0x08");
     assert_eq!(st("B0-01"), Some(Status::Fail), "bank 0 layout");

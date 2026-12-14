@@ -25,7 +25,10 @@ fn main() {
     println!("{}", path.display());
     std::io::stdout().flush().ok();
     if !quiet {
-        eprintln!("Simulated DALI-2 USB on {} (Ctrl-C to stop)", path.display());
+        eprintln!(
+            "Simulated DALI-2 USB on {} (Ctrl-C to stop)",
+            path.display()
+        );
     }
     // Non-blocking master.
     let fd = pty.master.as_raw_fd();
@@ -34,7 +37,11 @@ fn main() {
     nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFL(flags)).unwrap();
     let mut master = std::fs::File::from(pty.master);
     let _keep_slave_open = pty.slave;
-    let sim = if empty { Sim::unaddressed(4, 2) } else { Sim::demo() };
+    let sim = if empty {
+        Sim::unaddressed(4, 2)
+    } else {
+        Sim::demo()
+    };
     let mut link = SimLink::new(sim);
     let mut buf = [0u8; 1024];
     loop {

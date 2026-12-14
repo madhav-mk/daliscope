@@ -31,7 +31,10 @@ struct Prefs {
 }
 
 fn load_prefs(p: &PathBuf) -> Prefs {
-    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 fn save_prefs(p: &PathBuf, prefs: &Prefs) {
@@ -51,7 +54,10 @@ impl App {
     fn try_bus(&self) -> CmdResult<parking_lot::MutexGuard<'_, ()>> {
         self.bus
             .try_lock_for(Duration::from_millis(250))
-            .ok_or_else(|| "The bus is busy with another operation (e.g. addressing). Cancel it or wait.".to_string())
+            .ok_or_else(|| {
+                "The bus is busy with another operation (e.g. addressing). Cancel it or wait."
+                    .to_string()
+            })
     }
 }
 
@@ -143,7 +149,10 @@ fn csv_escape(s: &str) -> String {
 fn monitor_export(app: State<'_, App>, path: String, seqs: Option<Vec<u64>>) -> CmdResult<usize> {
     let r = app.records.lock();
     let wanted: Option<std::collections::HashSet<u64>> = seqs.map(|s| s.into_iter().collect());
-    let rows: Vec<&BusRecord> = r.iter().filter(|x| wanted.as_ref().is_none_or(|w| w.contains(&x.seq))).collect();
+    let rows: Vec<&BusRecord> = r
+        .iter()
+        .filter(|x| wanted.as_ref().is_none_or(|w| w.contains(&x.seq)))
+        .collect();
     let as_json = path.to_ascii_lowercase().ends_with(".jsonl");
     let mut out = String::new();
     if as_json {
@@ -158,7 +167,9 @@ fn monitor_export(app: State<'_, App>, path: String, seqs: Option<Vec<u64>>) -> 
                 "{},{:.3},{},{},{:?},{},{},{},{},{},{}\n",
                 x.seq,
                 x.host_ms,
-                x.bus_us.map(|u| format!("{:.3}", u as f64 / 1000.0)).unwrap_or_default(),
+                x.bus_us
+                    .map(|u| format!("{:.3}", u as f64 / 1000.0))
+                    .unwrap_or_default(),
                 x.delta_ms.map(|d| format!("{d:.3}")).unwrap_or_default(),
                 x.dir,
                 x.bits,
@@ -190,7 +201,11 @@ struct RawFrame {
 
 #[tauri::command]
 async fn send_raw(handle: AppHandle, frame: RawFrame) -> CmdResult<FrameResult> {
-    let mode = TxMode { send_twice: frame.send_twice, wait_response: frame.expect_answer, priority: frame.priority.unwrap_or(3) };
+    let mode = TxMode {
+        send_twice: frame.send_twice,
+        wait_response: frame.expect_answer,
+        priority: frame.priority.unwrap_or(3),
+    };
     blocking(handle, move |d| d.transact(frame.bits, frame.value, mode)).await
 }
 
@@ -224,10 +239,17 @@ fn run_job<T: Send + 'static>(
                 let mut l = last.lock();
                 if p.fraction >= 1.0 || l.elapsed() > Duration::from_millis(60) {
                     *l = Instant::now();
-                    let _ = h2.emit("job://progress", serde_json::json!({ "job": name, "progress": p }));
+                    let _ = h2.emit(
+                        "job://progress",
+                        serde_json::json!({ "job": name, "progress": p }),
+                    );
                 }
             };
-            let ctx = Ctx { bus: d.as_ref(), cancel: &cancel, progress: &progress };
+            let ctx = Ctx {
+                bus: d.as_ref(),
+                cancel: &cancel,
+                progress: &progress,
+            };
             f(&ctx)
         })
         .await
@@ -262,7 +284,12 @@ async fn scan(handle: AppHandle) -> CmdResult<ScanResult> {
 }
 
 #[tauri::command]
-async fn address(handle: AppHandle, gear: bool, devices: bool, mode: AddressingMode) -> CmdResult<Vec<ops::AddressingReport>> {
+async fn address(
+    handle: AppHandle,
+    gear: bool,
+    devices: bool,
+    mode: AddressingMode,
+) -> CmdResult<Vec<ops::AddressingReport>> {
     run_job(&handle, "address", move |ctx| {
         let mut reps = vec![];
         if gear {
@@ -287,7 +314,10 @@ fn compliance_catalog() -> Vec<dali_core::compliance::CatalogEntry> {
 
 /// Run the suite; each result is also emitted as `compliance://result` while it runs.
 #[tauri::command]
-async fn run_compliance(handle: AppHandle, options: dali_core::compliance::Options) -> CmdResult<dali_core::compliance::Report> {
+async fn run_compliance(
+    handle: AppHandle,
+    options: dali_core::compliance::Options,
+) -> CmdResult<dali_core::compliance::Report> {
     let h = handle.clone();
     run_job(&handle, "compliance", move |ctx| {
         dali_core::compliance::run(ctx, &options, &|r| {
@@ -316,17 +346,31 @@ fn save_text(path: String, text: String) -> CmdResult<()> {
 
 #[tauri::command]
 async fn read_gear(handle: AppHandle, address: u8) -> CmdResult<ops::GearInfo> {
-    run_job(&handle, "read", move |ctx| ops::read_gear(ctx, address, true)).await
+    run_job(&handle, "read", move |ctx| {
+        ops::read_gear(ctx, address, true)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn read_device(handle: AppHandle, address: u8) -> CmdResult<ops::DeviceInfo103> {
-    run_job(&handle, "read", move |ctx| ops::read_device(ctx, address, true)).await
+    run_job(&handle, "read", move |ctx| {
+        ops::read_device(ctx, address, true)
+    })
+    .await
 }
 
 #[tauri::command]
-async fn read_bank(handle: AppHandle, proto: Proto, address: u8, bank: u8) -> CmdResult<Vec<Option<u8>>> {
-    run_job(&handle, "bank", move |ctx| ops::read_bank(ctx.bus, proto, address, bank, None)).await
+async fn read_bank(
+    handle: AppHandle,
+    proto: Proto,
+    address: u8,
+    bank: u8,
+) -> CmdResult<Vec<Option<u8>>> {
+    run_job(&handle, "bank", move |ctx| {
+        ops::read_bank(ctx.bus, proto, address, bank, None)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +407,12 @@ fn gear_target(t: &str) -> CmdResult<u8> {
 }
 
 #[tauri::command]
-async fn write_gear(handle: AppHandle, target: String, param: GearParam, value: u8) -> CmdResult<()> {
+async fn write_gear(
+    handle: AppHandle,
+    target: String,
+    param: GearParam,
+    value: u8,
+) -> CmdResult<()> {
     let t = gear_target(&target)?;
     blocking(handle, move |d| ops::write_gear(d, t, param, value)).await
 }
@@ -376,7 +425,11 @@ async fn write_device(handle: AppHandle, address: u8, param: DeviceParam) -> Cmd
 #[tauri::command]
 async fn gear_level(handle: AppHandle, target: String, level: u8) -> CmdResult<()> {
     let t = gear_target(&target)?;
-    blocking(handle, move |d| d.transact(16, ops::gear::dapc(t, level), TxMode::plain()).map(|_| ())).await
+    blocking(handle, move |d| {
+        d.transact(16, ops::gear::dapc(t, level), TxMode::plain())
+            .map(|_| ())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -384,8 +437,15 @@ async fn gear_command(handle: AppHandle, target: String, opcode: u8) -> CmdResul
     let t = gear_target(&target)?;
     let twice = (0x20..=0x81).contains(&opcode);
     let query = (0x90..=0xC5).contains(&opcode);
-    let mode = TxMode { send_twice: twice, wait_response: query, priority: 3 };
-    blocking(handle, move |d| d.transact(16, ops::gear::cmd(t, opcode), mode)).await
+    let mode = TxMode {
+        send_twice: twice,
+        wait_response: query,
+        priority: 3,
+    };
+    blocking(handle, move |d| {
+        d.transact(16, ops::gear::cmd(t, opcode), mode)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -394,8 +454,16 @@ async fn identify(handle: AppHandle, proto: Proto, address: u8) -> CmdResult<()>
 }
 
 #[tauri::command]
-async fn set_short_address(handle: AppHandle, proto: Proto, address: u8, new_address: Option<u8>) -> CmdResult<()> {
-    blocking(handle, move |d| ops::set_short_address(d, proto, address, new_address)).await
+async fn set_short_address(
+    handle: AppHandle,
+    proto: Proto,
+    address: u8,
+    new_address: Option<u8>,
+) -> CmdResult<()> {
+    blocking(handle, move |d| {
+        ops::set_short_address(d, proto, address, new_address)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -418,12 +486,17 @@ fn pump(handle: AppHandle, rx: crossbeam_channel::Receiver<DongleEvent>) {
                 let _ = handle.emit("dongle://diag", g);
             }
             Ok(DongleEvent::Log { level, message }) => {
-                let _ = handle.emit("dongle://log", serde_json::json!({ "level": level, "message": message }));
+                let _ = handle.emit(
+                    "dongle://log",
+                    serde_json::json!({ "level": level, "message": message }),
+                );
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
-        if !batch.is_empty() && (last_flush.elapsed() >= Duration::from_millis(50) || batch.len() > 400) {
+        if !batch.is_empty()
+            && (last_flush.elapsed() >= Duration::from_millis(50) || batch.len() > 400)
+        {
             flush(&handle, &mut batch);
             last_flush = Instant::now();
         }
@@ -476,7 +549,9 @@ fn main() {
                 prefs_path,
             });
             let h = app.handle().clone();
-            std::thread::Builder::new().name("event-pump".into()).spawn(move || pump(h, rx))?;
+            std::thread::Builder::new()
+                .name("event-pump".into())
+                .spawn(move || pump(h, rx))?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

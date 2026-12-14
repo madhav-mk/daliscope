@@ -6,18 +6,40 @@ use serde::Serialize;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
     /// Our frame went out on the bus (event type 0, info = bit count).
-    Sent { id: u8, bits: u8, value: u32 },
+    Sent {
+        id: u8,
+        bits: u8,
+        value: u32,
+    },
     /// The interface sent a configured auto answer.
-    AutoAnswerSent { value: u8 },
-    SendCollision { id: u8 },
-    SendBusError { id: u8 },
-    SendTimeout { id: u8 },
+    AutoAnswerSent {
+        value: u8,
+    },
+    SendCollision {
+        id: u8,
+    },
+    SendBusError {
+        id: u8,
+    },
+    SendTimeout {
+        id: u8,
+    },
     /// Backward frame handling for one of our queries (event type 1).
-    AnswerNo { id: u8 },
-    Answer { id: u8, value: u8 },
-    AnswerCollision { id: u8 },
+    AnswerNo {
+        id: u8,
+    },
+    Answer {
+        id: u8,
+        value: u8,
+    },
+    AnswerCollision {
+        id: u8,
+    },
     /// A frame seen on the bus that we did not send (event type 2).
-    Received { bits: u8, value: u32 },
+    Received {
+        bits: u8,
+        value: u32,
+    },
     StartStopOnly,
     FramingError,
     /// Line and interface events (event type 3).
@@ -27,11 +49,25 @@ pub enum EventKind {
     SendBufferFull,
     SendBufferEmpty,
     BusSupplyWarning,
-    MacroStopped { macro_cmd: u8 },
-    MacroIntermediate { macro_cmd: u8, data: Vec<u8> },
-    MacroError { macro_cmd: u8, data: Vec<u8> },
-    MacroSuccess { macro_cmd: u8, data: Vec<u8> },
-    Unknown { status: u8, data: Vec<u8> },
+    MacroStopped {
+        macro_cmd: u8,
+    },
+    MacroIntermediate {
+        macro_cmd: u8,
+        data: Vec<u8>,
+    },
+    MacroError {
+        macro_cmd: u8,
+        data: Vec<u8>,
+    },
+    MacroSuccess {
+        macro_cmd: u8,
+        data: Vec<u8>,
+    },
+    Unknown {
+        status: u8,
+        data: Vec<u8>,
+    },
 }
 
 impl EventKind {
@@ -183,15 +219,25 @@ pub fn parse_with(data: &[u8], has_tick: bool, has_line: bool, layouts: u8) -> O
     let b0 = d.first().copied();
     use EventKind::*;
     let kind = match (etype, info) {
-        (0, 1..=32) => Sent { id: b0?, bits: info, value: frame_value_in(&d[1..], info, layouts) },
+        (0, 1..=32) => Sent {
+            id: b0?,
+            bits: info,
+            value: frame_value_in(&d[1..], info, layouts),
+        },
         (0, 60) => AutoAnswerSent { value: *d.get(1)? },
         (0, 61) => SendCollision { id: b0? },
         (0, 62) => SendBusError { id: b0? },
         (0, 63) => SendTimeout { id: b0? },
         (1, 0) => AnswerNo { id: b0? },
-        (1, 8) => Answer { id: b0?, value: *d.get(1)? },
+        (1, 8) => Answer {
+            id: b0?,
+            value: *d.get(1)?,
+        },
         (1, 63) => AnswerCollision { id: b0? },
-        (2, 1..=32) => Received { bits: info, value: frame_value_in(d, info, layouts) },
+        (2, 1..=32) => Received {
+            bits: info,
+            value: frame_value_in(d, info, layouts),
+        },
         (2, 62) => StartStopOnly,
         (2, 63) => FramingError,
         (3, 0) => BusError,
@@ -201,17 +247,35 @@ pub fn parse_with(data: &[u8], has_tick: bool, has_line: bool, layouts: u8) -> O
         (3, 4) => SendBufferEmpty,
         (3, 5) => BusSupplyWarning,
         (3, 60) => MacroStopped { macro_cmd: b0? },
-        (3, 61) => MacroIntermediate { macro_cmd: b0?, data: d[1..].to_vec() },
-        (3, 62) => MacroError { macro_cmd: b0?, data: d[1..].to_vec() },
-        (3, 63) => MacroSuccess { macro_cmd: b0?, data: d[1..].to_vec() },
-        _ => Unknown { status, data: d.to_vec() },
+        (3, 61) => MacroIntermediate {
+            macro_cmd: b0?,
+            data: d[1..].to_vec(),
+        },
+        (3, 62) => MacroError {
+            macro_cmd: b0?,
+            data: d[1..].to_vec(),
+        },
+        (3, 63) => MacroSuccess {
+            macro_cmd: b0?,
+            data: d[1..].to_vec(),
+        },
+        _ => Unknown {
+            status,
+            data: d.to_vec(),
+        },
     };
     let frame = match kind {
         Sent { .. } => d.get(1..).unwrap_or_default().to_vec(),
         Received { .. } => d.to_vec(),
         _ => Vec::new(),
     };
-    Some(RawEvent { tick, line, kind, frame, payload: data.to_vec() })
+    Some(RawEvent {
+        tick,
+        line,
+        kind,
+        frame,
+        payload: data.to_vec(),
+    })
 }
 
 /// Builds an event payload (used by the simulator and tests).
@@ -235,12 +299,31 @@ mod tests {
     #[test]
     fn parses_sent_and_received() {
         let e = parse(&build(10, 0, 0, 16, &[5, 0, 0, 0xFF, 0xA0]), true, true).unwrap();
-        assert_eq!(e.kind, EventKind::Sent { id: 5, bits: 16, value: 0xFFA0 });
+        assert_eq!(
+            e.kind,
+            EventKind::Sent {
+                id: 5,
+                bits: 16,
+                value: 0xFFA0
+            }
+        );
         let e = parse(&build(11, 0, 2, 24, &[0, 0x00, 0x0C, 0x03]), true, true).unwrap();
-        assert_eq!(e.kind, EventKind::Received { bits: 24, value: 0x000C03 });
+        assert_eq!(
+            e.kind,
+            EventKind::Received {
+                bits: 24,
+                value: 0x000C03
+            }
+        );
         // little-endian payload is detected too
         let e = parse(&build(11, 0, 2, 16, &[0xA0, 0xFF, 0, 0]), true, true).unwrap();
-        assert_eq!(e.kind, EventKind::Received { bits: 16, value: 0xFFA0 });
+        assert_eq!(
+            e.kind,
+            EventKind::Received {
+                bits: 16,
+                value: 0xFFA0
+            }
+        );
         let e = parse(&build(12, 0, 1, 8, &[5, 0xFE]), true, true).unwrap();
         assert_eq!(e.kind, EventKind::Answer { id: 5, value: 0xFE });
         assert_eq!(e.tick, Some(12));

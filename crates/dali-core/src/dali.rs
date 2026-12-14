@@ -139,7 +139,10 @@ pub fn instance_type_name(t: u8) -> &'static str {
 }
 
 fn group_list(v: u8, base: u8) -> String {
-    let g: Vec<String> = (0..8).filter(|b| v & (1 << b) != 0).map(|b| (base + b).to_string()).collect();
+    let g: Vec<String> = (0..8)
+        .filter(|b| v & (1 << b) != 0)
+        .map(|b| (base + b).to_string())
+        .collect();
     if g.is_empty() {
         "none".into()
     } else {
@@ -383,7 +386,11 @@ pub fn decode16(v: u32, edt: Option<u8>) -> Decoded {
                 }
                 x
             }
-            None => Decoded::new(Family::GearSpecial, "special", format!("RESERVED SPECIAL 0x{a:02X}")),
+            None => Decoded::new(
+                Family::GearSpecial,
+                "special",
+                format!("RESERVED SPECIAL 0x{a:02X}"),
+            ),
         };
         x.key = Some(CmdKey::GearSpecial(a));
         x.query = matches!(a, 0xA9 | 0xB9 | 0xBB | 0xC7);
@@ -593,7 +600,11 @@ fn occupancy_event_text(info: u16) -> String {
     format!(
         "{}, {}{}, {} sensor",
         if b & 2 != 0 { "occupied" } else { "vacant" },
-        if b & 1 != 0 { "movement" } else { "no movement" },
+        if b & 1 != 0 {
+            "movement"
+        } else {
+            "no movement"
+        },
         if b & 4 != 0 { ", repeat" } else { "" },
         if b & 8 != 0 { "movement" } else { "presence" }
     )
@@ -629,15 +640,35 @@ pub fn decode_event(v: u32) -> Decoded {
     let f = |hi: u32, lo: u32| ((v >> lo) & ((1 << (hi - lo + 1)) - 1)) as u8;
     let info = (v & 0x3FF) as u16;
     let (target, itype, scheme) = if !bit(23) && !bit(15) {
-        (format!("D{} · IT{}", f(22, 17), f(14, 10)), Some(f(14, 10)), "device")
+        (
+            format!("D{} · IT{}", f(22, 17), f(14, 10)),
+            Some(f(14, 10)),
+            "device",
+        )
     } else if !bit(23) && bit(15) {
-        (format!("D{} · I{}", f(22, 17), f(14, 10)), None, "device/instance")
+        (
+            format!("D{} · I{}", f(22, 17), f(14, 10)),
+            None,
+            "device/instance",
+        )
     } else if bit(23) && !bit(22) && !bit(15) {
-        (format!("DG{} · IT{}", f(21, 17), f(14, 10)), Some(f(14, 10)), "device group")
+        (
+            format!("DG{} · IT{}", f(21, 17), f(14, 10)),
+            Some(f(14, 10)),
+            "device group",
+        )
     } else if bit(23) && !bit(22) && bit(15) {
-        (format!("IT{} · I{}", f(21, 17), f(14, 10)), Some(f(21, 17)), "instance")
+        (
+            format!("IT{} · I{}", f(21, 17), f(14, 10)),
+            Some(f(21, 17)),
+            "instance",
+        )
     } else if bit(23) && bit(22) && !bit(15) {
-        (format!("IG{} · IT{}", f(21, 17), f(14, 10)), Some(f(14, 10)), "instance group")
+        (
+            format!("IG{} · IT{}", f(21, 17), f(14, 10)),
+            Some(f(14, 10)),
+            "instance group",
+        )
     } else {
         let mut x = Decoded::new(Family::Event, "—", "POWER NOTIFICATION / RESERVED");
         x.detail = format!("raw 0x{v:06X}");
@@ -646,7 +677,13 @@ pub fn decode_event(v: u32) -> Decoded {
     let mut x = Decoded::new(
         Family::Event,
         target,
-        format!("EVENT {}", itype.map(instance_type_name).unwrap_or("(type via instance)")).to_uppercase(),
+        format!(
+            "EVENT {}",
+            itype
+                .map(instance_type_name)
+                .unwrap_or("(type via instance)")
+        )
+        .to_uppercase(),
     );
     x.detail = format!("{} · scheme: {scheme}", event_info_text(itype, info));
     x
@@ -684,7 +721,11 @@ pub fn decode24(v: u32) -> Decoded {
                     }
                     x
                 }
-                None => Decoded::new(Family::DeviceSpecial, "special", format!("RESERVED 0xC1 0x{i:02X}")),
+                None => Decoded::new(
+                    Family::DeviceSpecial,
+                    "special",
+                    format!("RESERVED 0xC1 0x{i:02X}"),
+                ),
             };
             x.key = Some(CmdKey::DeviceSpecial(i));
             x.query = matches!(i, 0x03 | 0x09 | 0x0A | 0x20);
@@ -692,7 +733,11 @@ pub fn decode24(v: u32) -> Decoded {
             x
         }
         0xC5 => {
-            let mut x = Decoded::new(Family::DeviceSpecial, "special", "DIRECT WRITE MEMORY (DTR0)");
+            let mut x = Decoded::new(
+                Family::DeviceSpecial,
+                "special",
+                "DIRECT WRITE MEMORY (DTR0)",
+            );
             x.detail = format!("offset 0x{i:02X} ← 0x{o:02X}");
             x.query = true;
             x
@@ -711,7 +756,9 @@ pub fn decode24(v: u32) -> Decoded {
             let dev = device_target(a);
             let (sel, sel_type) = instance_selector(i);
             if i == 0xFE {
-                let name = device_command_name(o).map(String::from).unwrap_or(format!("DEVICE CMD 0x{o:02X}"));
+                let name = device_command_name(o)
+                    .map(String::from)
+                    .unwrap_or(format!("DEVICE CMD 0x{o:02X}"));
                 let mut x = Decoded::new(Family::Device, dev, name);
                 x.key = Some(CmdKey::Device(o));
                 x.config = o <= 0x21;
@@ -758,8 +805,16 @@ pub fn decode(bits: u8, value: u32, edt: Option<u8>) -> Decoded {
             x
         }
         25 => Decoded::new(Family::Other, "eDALI", format!("eDALI 0x{value:07X}")),
-        17 => Decoded::new(Family::Other, "17-bit", format!("17-bit frame 0x{value:05X}")),
-        n => Decoded::new(Family::Other, format!("{n}-bit"), format!("{n}-bit frame 0x{value:X}")),
+        17 => Decoded::new(
+            Family::Other,
+            "17-bit",
+            format!("17-bit frame 0x{value:05X}"),
+        ),
+        n => Decoded::new(
+            Family::Other,
+            format!("{n}-bit"),
+            format!("{n}-bit frame 0x{value:X}"),
+        ),
     }
 }
 
@@ -768,19 +823,40 @@ pub fn decode(bits: u8, value: u32, edt: Option<u8>) -> Decoded {
 // ---------------------------------------------------------------------------
 
 pub fn interpret_answer(key: Option<CmdKey>, v: u8) -> String {
-    let yes = || if v == 0xFF { "YES".to_string() } else { format!("0x{v:02X}") };
-    let Some(key) = key else { return format!("0x{v:02X} ({v})") };
+    let yes = || {
+        if v == 0xFF {
+            "YES".to_string()
+        } else {
+            format!("0x{v:02X}")
+        }
+    };
+    let Some(key) = key else {
+        return format!("0x{v:02X} ({v})");
+    };
     match key {
         CmdKey::Gear(op) => match op {
             0x90 => bits_text(
                 v,
-                &["gear failure", "lamp failure", "lamp on", "limit error", "fade running", "reset state", "short address MASK", "power cycle seen"],
+                &[
+                    "gear failure",
+                    "lamp failure",
+                    "lamp on",
+                    "limit error",
+                    "fade running",
+                    "reset state",
+                    "short address MASK",
+                    "power cycle seen",
+                ],
             ),
             0x91..=0x96 | 0x9B => yes(),
             0x97 => format!("{}.{}", v >> 2, v & 3),
             0x99 | 0xA7 => format!("DT{v} {}", device_type_name(v)),
             0xA0..=0xA4 | 0x9A | 0xB0..=0xBF => level_text(v),
-            0xA5 => format!("fade time {} · fade rate {}", fade_time_text(v >> 4), fade_rate_text(v & 0x0F)),
+            0xA5 => format!(
+                "fade time {} · fade rate {}",
+                fade_time_text(v >> 4),
+                fade_rate_text(v & 0x0F)
+            ),
             0xA8 => format!("base {} × multiplier {}", v & 0x0F, (v >> 4) & 7),
             0xC0 => format!("groups {}", group_list(v, 0)),
             0xC1 => format!("groups {}", group_list(v, 8)),
@@ -791,14 +867,38 @@ pub fn interpret_answer(key: Option<CmdKey>, v: u8) -> String {
         CmdKey::DeviceSpecial(0x0A) => format!("D{}", v & 0x3F),
         CmdKey::DeviceSpecial(_) => yes(),
         CmdKey::Device(op) => match op {
-            0x30 => bits_text(v, &["input device error", "quiescent mode", "short address MASK", "app. active", "app. controller error", "power cycle seen", "reset state", ""]),
+            0x30 => bits_text(
+                v,
+                &[
+                    "input device error",
+                    "quiescent mode",
+                    "short address MASK",
+                    "app. active",
+                    "app. controller error",
+                    "power cycle seen",
+                    "reset state",
+                    "",
+                ],
+            ),
             0x34 => format!("{}.{}", v >> 2, v & 3),
             0x35 => format!("{v} instance(s)"),
             0x41 => format!("groups {}", group_list(v, 0)),
             0x42 => format!("groups {}", group_list(v, 8)),
             0x43 => format!("groups {}", group_list(v, 16)),
             0x44 => format!("groups {}", group_list(v, 24)),
-            0x46 => bits_text(v, &["application controller present", "number of instances > 0", "app. controller always active", "", "", "", "", ""]),
+            0x46 => bits_text(
+                v,
+                &[
+                    "application controller present",
+                    "number of instances > 0",
+                    "app. controller always active",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                ],
+            ),
             0x31..=0x33 | 0x3D | 0x40 | 0x45 | 0x48 | 0x49 => yes(),
             _ => format!("0x{v:02X} ({v})"),
         },
@@ -816,7 +916,10 @@ pub fn interpret_answer(key: Option<CmdKey>, v: u8) -> String {
                     _ => "?",
                 }
             ),
-            0x83 => bits_text(v, &["instance error", "instance active", "", "", "", "", "", ""]),
+            0x83 => bits_text(
+                v,
+                &["instance error", "instance active", "", "", "", "", "", ""],
+            ),
             _ => format!("0x{v:02X} ({v})"),
         },
         CmdKey::InstanceType(3, op) => match op {
@@ -880,15 +983,25 @@ impl Annotator {
             },
             (16, Some(CmdKey::Gear(op))) if x.command.contains("(DTR0)") => {
                 let ctx = match op {
-                    0x2A..=0x2D | 0x40..=0x4F => self.dtr[0].map(level_text).map(|s| format!("DTR0 = {s}")),
-                    0x2E => self.dtr[0].map(fade_time_text).map(|s| format!("DTR0 = {s}")),
-                    0x2F => self.dtr[0].map(fade_rate_text).map(|s| format!("DTR0 = {s}")),
-                    0x80 => self.dtr[0].map(short_address_param).map(|s| format!("DTR0 = {s}")),
+                    0x2A..=0x2D | 0x40..=0x4F => {
+                        self.dtr[0].map(level_text).map(|s| format!("DTR0 = {s}"))
+                    }
+                    0x2E => self.dtr[0]
+                        .map(fade_time_text)
+                        .map(|s| format!("DTR0 = {s}")),
+                    0x2F => self.dtr[0]
+                        .map(fade_rate_text)
+                        .map(|s| format!("DTR0 = {s}")),
+                    0x80 => self.dtr[0]
+                        .map(short_address_param)
+                        .map(|s| format!("DTR0 = {s}")),
                     _ => Some(d0(self)),
                 };
                 x.detail = ctx.unwrap_or_default();
             }
-            (24, Some(CmdKey::Device(_) | CmdKey::Instance(_) | CmdKey::InstanceType(..))) if x.command.contains("(DTR") => {
+            (24, Some(CmdKey::Device(_) | CmdKey::Instance(_) | CmdKey::InstanceType(..)))
+                if x.command.contains("(DTR") =>
+            {
                 let parts: Vec<String> = (0..3)
                     .filter(|i| x.command.contains(&format!("DTR{i}")))
                     .filter_map(|i| self.dtr[i].map(|v| format!("DTR{i} = {v}")))
@@ -898,7 +1011,11 @@ impl Annotator {
             _ => {}
         }
         if repeat && x.config {
-            x.detail = if x.detail.is_empty() { "2nd (send-twice)".into() } else { format!("{} · 2nd (send-twice)", x.detail) };
+            x.detail = if x.detail.is_empty() {
+                "2nd (send-twice)".into()
+            } else {
+                format!("{} · 2nd (send-twice)", x.detail)
+            };
         }
         if x.query {
             self.last_query = Some((x.key, t_ms));

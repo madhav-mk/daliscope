@@ -19,7 +19,11 @@ pub trait DaliBus {
 
 impl DaliBus for Dongle {
     fn send(&self, bits: u8, value: u32, twice: bool) -> Result<()> {
-        let mode = if twice { TxMode::twice() } else { TxMode::plain() };
+        let mode = if twice {
+            TxMode::twice()
+        } else {
+            TxMode::plain()
+        };
         self.transact(bits, value, mode).map(|_| ())
     }
     fn query(&self, bits: u8, value: u32) -> Result<FrameResult> {
@@ -239,7 +243,11 @@ impl Ctx<'_> {
         }
     }
     fn report(&self, phase: &str, message: impl Into<String>, fraction: f32) {
-        (self.progress)(Progress { phase: phase.into(), message: message.into(), fraction });
+        (self.progress)(Progress {
+            phase: phase.into(),
+            message: message.into(),
+            fraction,
+        });
     }
 }
 
@@ -269,10 +277,21 @@ pub fn scan(ctx: &Ctx, proto: Proto) -> Result<Vec<ScanEntry>> {
 pub fn scan_range(ctx: &Ctx, proto: Proto, start: f32, span: f32) -> Result<Vec<ScanEntry>> {
     let mut out = Vec::new();
     let bus = ctx.bus;
-    ctx.bus.note(&format!("Scanning {} addresses", if proto == Proto::Gear { "control gear" } else { "control device" }));
+    ctx.bus.note(&format!(
+        "Scanning {} addresses",
+        if proto == Proto::Gear {
+            "control gear"
+        } else {
+            "control device"
+        }
+    ));
     for a in 0..64u8 {
         ctx.check()?;
-        ctx.report("scan", format!("Scanning {}{a}", proto.prefix()), start + span * (a as f32 / 64.0));
+        ctx.report(
+            "scan",
+            format!("Scanning {}{a}", proto.prefix()),
+            start + span * (a as f32 / 64.0),
+        );
         let duplicate = match present(bus, proto, a)? {
             FrameResult::Answer(_) => false,
             FrameResult::Collision => true,
@@ -295,7 +314,8 @@ pub fn scan_range(ctx: &Ctx, proto: Proto, start: f32, span: f32) -> Result<Vec<
                     None => {}
                 },
                 Proto::Device => {
-                    let n = ans(bus.query(24, dev::cmd(dev::short(a), dev::DEVICE, 0x35))?).unwrap_or(0);
+                    let n = ans(bus.query(24, dev::cmd(dev::short(a), dev::DEVICE, 0x35))?)
+                        .unwrap_or(0);
                     for i in 0..n.min(8) {
                         if let Some(t) = ans(bus.query(24, dev::cmd(dev::short(a), i, 0x80))?) {
                             types.push(t);
@@ -304,24 +324,47 @@ pub fn scan_range(ctx: &Ctx, proto: Proto, start: f32, span: f32) -> Result<Vec<
                 }
             }
         }
-        out.push(ScanEntry { proto, address: a, duplicate, types });
+        out.push(ScanEntry {
+            proto,
+            address: a,
+            duplicate,
+            types,
+        });
     }
     Ok(out)
 }
 
 /// IEC 62386 random-address binary search. Returns the assigned addresses.
-pub fn address(ctx: &Ctx, proto: Proto, mode: AddressingMode, reserved: &[u8]) -> Result<AddressingReport> {
+pub fn address(
+    ctx: &Ctx,
+    proto: Proto,
+    mode: AddressingMode,
+    reserved: &[u8],
+) -> Result<AddressingReport> {
     let sp = Special { bits: proto.bits() };
     let bits = proto.bits();
     let bus = ctx.bus;
-    let mut rep = AddressingReport { proto: Some(proto), ..Default::default() };
-    let name = if proto == Proto::Gear { "control gear" } else { "control devices" };
+    let mut rep = AddressingReport {
+        proto: Some(proto),
+        ..Default::default()
+    };
+    let name = if proto == Proto::Gear {
+        "control gear"
+    } else {
+        "control devices"
+    };
 
     let mut used: Vec<u8> = reserved.to_vec();
     match mode {
         AddressingMode::NewInstallation => {
-            ctx.report("prepare", format!("Deleting all {name} short addresses"), 0.0);
-            bus.note(&format!("Addressing {name}: new installation (delete all addresses)"));
+            ctx.report(
+                "prepare",
+                format!("Deleting all {name} short addresses"),
+                0.0,
+            );
+            bus.note(&format!(
+                "Addressing {name}: new installation (delete all addresses)"
+            ));
             bus.send(bits, sp.frame(Sp::Dtr0, 0xFF), false)?;
             let del = match proto {
                 Proto::Gear => gear::cmd(gear::BROADCAST, 0x80),
@@ -333,7 +376,11 @@ pub fn address(ctx: &Ctx, proto: Proto, mode: AddressingMode, reserved: &[u8]) -
             bus.note(&format!("Addressing {name}: system extension"));
             for a in 0..64u8 {
                 ctx.check()?;
-                ctx.report("prepare", format!("Checking {}{a}", proto.prefix()), a as f32 / 640.0);
+                ctx.report(
+                    "prepare",
+                    format!("Checking {}{a}", proto.prefix()),
+                    a as f32 / 640.0,
+                );
                 if present(bus, proto, a)?.yes() {
                     used.push(a);
                     rep.existing.push(a);
@@ -341,7 +388,11 @@ pub fn address(ctx: &Ctx, proto: Proto, mode: AddressingMode, reserved: &[u8]) -
             }
         }
     }
-    let scope = if mode == AddressingMode::NewInstallation { InitScope::All } else { InitScope::Unaddressed };
+    let scope = if mode == AddressingMode::NewInstallation {
+        InitScope::All
+    } else {
+        InitScope::Unaddressed
+    };
     ctx.check()?;
     bus.send(bits, sp.frame(Sp::Initialise, sp.init_arg(scope)), true)?;
     bus.send(bits, sp.frame(Sp::Randomise, 0), true)?;
@@ -387,15 +438,25 @@ pub fn address(ctx: &Ctx, proto: Proto, mode: AddressingMode, reserved: &[u8]) -
                 break;
             };
             bus.send(bits, sp.frame(Sp::Program, sp.addr_arg(next)), false)?;
-            let ok = bus.query(bits, sp.frame(Sp::Verify, sp.addr_arg(next)))?.yes();
+            let ok = bus
+                .query(bits, sp.frame(Sp::Verify, sp.addr_arg(next)))?
+                .yes();
             if ok {
                 used.push(next);
                 rep.assigned.push((next, lo));
                 found += 1;
-                ctx.report("address", format!("{}{next} ← random 0x{lo:06X}", proto.prefix()), (found as f32 / 8.0).min(0.95));
-                bus.note(&format!("Assigned {}{next} to random address 0x{lo:06X}", proto.prefix()));
+                ctx.report(
+                    "address",
+                    format!("{}{next} ← random 0x{lo:06X}", proto.prefix()),
+                    (found as f32 / 8.0).min(0.95),
+                );
+                bus.note(&format!(
+                    "Assigned {}{next} to random address 0x{lo:06X}",
+                    proto.prefix()
+                ));
             } else {
-                rep.failures.push(format!("verify failed for random 0x{lo:06X}"));
+                rep.failures
+                    .push(format!("verify failed for random 0x{lo:06X}"));
                 bus.note(&format!("Verify failed for random 0x{lo:06X}"));
             }
             bus.send(bits, sp.frame(Sp::Withdraw, 0), false)?;
@@ -423,12 +484,19 @@ pub fn set_short_address(bus: &dyn DaliBus, proto: Proto, a: u8, new: Option<u8>
             return Err(DongleError::Other("address must be 0-63".into()));
         }
         if n != a && present(bus, proto, n)?.yes() {
-            return Err(DongleError::Other(format!("{}{n} is already in use", proto.prefix())));
+            return Err(DongleError::Other(format!(
+                "{}{n} is already in use",
+                proto.prefix()
+            )));
         }
     }
     match proto {
         Proto::Gear => {
-            bus.send(16, gear::special(gear::DTR0, new.map(gear::short).unwrap_or(0xFF)), false)?;
+            bus.send(
+                16,
+                gear::special(gear::DTR0, new.map(gear::short).unwrap_or(0xFF)),
+                false,
+            )?;
             bus.send(16, gear::cmd(gear::short(a), 0x80), true)
         }
         Proto::Device => {
@@ -470,7 +538,9 @@ impl Bank0 {
     pub fn parse(b: &[Option<u8>]) -> Self {
         let get = |i: usize| b.get(i).copied().flatten();
         let many = |s: usize, n: usize| -> Option<u64> {
-            (s..s + n).map(get).try_fold(0u64, |acc, x| x.map(|v| (acc << 8) | v as u64))
+            (s..s + n)
+                .map(get)
+                .try_fold(0u64, |acc, x| x.map(|v| (acc << 8) | v as u64))
         };
         Self {
             last_address: get(0).unwrap_or(0),
@@ -491,10 +561,26 @@ impl Bank0 {
 
 /// Read a memory bank with DTR1 = bank, DTR0 = 0 and repeated
 /// READ MEMORY LOCATION (which auto-increments DTR0). Unanswered cells are None.
-pub fn read_bank(bus: &dyn DaliBus, proto: Proto, a: u8, bank: u8, max_len: Option<u8>) -> Result<Vec<Option<u8>>> {
+pub fn read_bank(
+    bus: &dyn DaliBus,
+    proto: Proto,
+    a: u8,
+    bank: u8,
+    max_len: Option<u8>,
+) -> Result<Vec<Option<u8>>> {
     let (bits, dtr1, dtr0, read) = match proto {
-        Proto::Gear => (16, gear::special(gear::DTR1, bank), gear::special(gear::DTR0, 0), gear::cmd(gear::short(a), 0xC5)),
-        Proto::Device => (24, dev::special(dev::DTR1, bank), dev::special(dev::DTR0, 0), dev::cmd(dev::short(a), dev::DEVICE, 0x3C)),
+        Proto::Gear => (
+            16,
+            gear::special(gear::DTR1, bank),
+            gear::special(gear::DTR0, 0),
+            gear::cmd(gear::short(a), 0xC5),
+        ),
+        Proto::Device => (
+            24,
+            dev::special(dev::DTR1, bank),
+            dev::special(dev::DTR0, 0),
+            dev::cmd(dev::short(a), dev::DEVICE, 0x3C),
+        ),
     };
     bus.send(bits, dtr1, false)?;
     bus.send(bits, dtr0, false)?;
@@ -542,8 +628,12 @@ pub struct GearInfo {
 
 pub fn read_gear(ctx: &Ctx, a: u8, with_bank0: bool) -> Result<GearInfo> {
     let bus = ctx.bus;
-    let q = |op: u8| -> Result<Option<u8>> { Ok(ans(bus.query(16, gear::cmd(gear::short(a), op))?)) };
-    let mut g = GearInfo { address: a, ..Default::default() };
+    let q =
+        |op: u8| -> Result<Option<u8>> { Ok(ans(bus.query(16, gear::cmd(gear::short(a), op))?)) };
+    let mut g = GearInfo {
+        address: a,
+        ..Default::default()
+    };
     ctx.report("read", format!("A{a}: basic"), 0.0);
     g.status = q(0x90)?;
     g.version = q(0x97)?;
@@ -748,7 +838,10 @@ pub fn read_device(ctx: &Ctx, a: u8, with_bank0: bool) -> Result<DeviceInfo103> 
     let addr = dev::short(a);
     let dq = |op: u8| -> Result<FrameResult> { bus.query(24, dev::cmd(addr, dev::DEVICE, op)) };
     let iq = |i: u8, op: u8| -> Result<FrameResult> { bus.query(24, dev::cmd(addr, i, op)) };
-    let mut d = DeviceInfo103 { address: a, ..Default::default() };
+    let mut d = DeviceInfo103 {
+        address: a,
+        ..Default::default()
+    };
     ctx.report("read", format!("D{a}: device"), 0.0);
     d.status = ans(dq(0x30)?);
     d.capabilities = ans(dq(0x46)?);
@@ -757,9 +850,15 @@ pub fn read_device(ctx: &Ctx, a: u8, with_bank0: bool) -> Result<DeviceInfo103> 
     d.operating_mode = ans(dq(0x3E)?);
     d.application_enabled = yes(dq(0x3D)?);
     d.power_cycle_notification = yes(dq(0x45)?);
-    let gs: Vec<Option<u8>> = (0x41..=0x44).map(|op| dq(op).map(ans)).collect::<Result<_>>()?;
+    let gs: Vec<Option<u8>> = (0x41..=0x44)
+        .map(|op| dq(op).map(ans))
+        .collect::<Result<_>>()?;
     if gs.iter().all(|g| g.is_some()) {
-        d.groups = Some(gs.iter().enumerate().fold(0u32, |acc, (i, g)| acc | (g.unwrap() as u32) << (8 * i)));
+        d.groups = Some(
+            gs.iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, g)| acc | (g.unwrap() as u32) << (8 * i)),
+        );
     }
     if let (Some(h), Some(m), Some(l)) = (ans(dq(0x39)?), ans(dq(0x3A)?), ans(dq(0x3B)?)) {
         d.random_address = Some((h as u32) << 16 | (m as u32) << 8 | l as u32);
@@ -767,8 +866,15 @@ pub fn read_device(ctx: &Ctx, a: u8, with_bank0: bool) -> Result<DeviceInfo103> 
     let n = d.instance_count.unwrap_or(0).min(32);
     for i in 0..n {
         ctx.check()?;
-        ctx.report("read", format!("D{a}: instance {i}"), 0.2 + 0.6 * (i as f32 / n.max(1) as f32));
-        let mut inst = InstanceInfo { index: i, ..Default::default() };
+        ctx.report(
+            "read",
+            format!("D{a}: instance {i}"),
+            0.2 + 0.6 * (i as f32 / n.max(1) as f32),
+        );
+        let mut inst = InstanceInfo {
+            index: i,
+            ..Default::default()
+        };
         inst.instance_type = ans(iq(i, 0x80)?);
         inst.resolution = ans(iq(i, 0x81)?);
         inst.enabled = yes(iq(i, 0x86)?);
@@ -779,13 +885,20 @@ pub fn read_device(ctx: &Ctx, a: u8, with_bank0: bool) -> Result<DeviceInfo103> 
         inst.group2 = ans(iq(i, 0x8A)?);
         inst.error = ans(iq(i, 0x82)?);
         inst.status = ans(iq(i, 0x83)?);
-        let f: Vec<Option<u8>> = (0x90..=0x92).map(|op| iq(i, op).map(ans)).collect::<Result<_>>()?;
+        let f: Vec<Option<u8>> = (0x90..=0x92)
+            .map(|op| iq(i, op).map(ans))
+            .collect::<Result<_>>()?;
         if let [Some(a0), b1, b2] = f.as_slice() {
-            inst.event_filter = Some(*a0 as u32 | (b1.unwrap_or(0) as u32) << 8 | (b2.unwrap_or(0) as u32) << 16);
+            inst.event_filter =
+                Some(*a0 as u32 | (b1.unwrap_or(0) as u32) << 8 | (b2.unwrap_or(0) as u32) << 16);
         }
         // Input value: first byte via QUERY INPUT VALUE, the rest via LATCH.
         if let Some(first) = ans(iq(i, 0x8C)?) {
-            let bytes = inst.resolution.map(|r| (r as u32).div_ceil(8)).unwrap_or(1).clamp(1, 4);
+            let bytes = inst
+                .resolution
+                .map(|r| (r as u32).div_ceil(8))
+                .unwrap_or(1)
+                .clamp(1, 4);
             let mut v = first as u32;
             for _ in 1..bytes {
                 v = (v << 8) | ans(iq(i, 0x8D)?).unwrap_or(0) as u32;

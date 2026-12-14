@@ -40,9 +40,18 @@ pub struct Scope {
 impl Scope {
     /// `addr` is `host` or `host:port` (default port 5025).
     pub fn connect(addr: &str) -> Result<Self> {
-        let a = if addr.contains(':') { addr.to_string() } else { format!("{addr}:5025") };
-        let sa = a.to_socket_addrs().map_err(|e| err(format!("scope address {a}: {e}")))?.next().ok_or_else(|| err(format!("scope address {a}: no result")))?;
-        let s = TcpStream::connect_timeout(&sa, Duration::from_secs(3)).map_err(|e| err(format!("cannot connect to scope {a}: {e}")))?;
+        let a = if addr.contains(':') {
+            addr.to_string()
+        } else {
+            format!("{addr}:5025")
+        };
+        let sa = a
+            .to_socket_addrs()
+            .map_err(|e| err(format!("scope address {a}: {e}")))?
+            .next()
+            .ok_or_else(|| err(format!("scope address {a}: no result")))?;
+        let s = TcpStream::connect_timeout(&sa, Duration::from_secs(3))
+            .map_err(|e| err(format!("cannot connect to scope {a}: {e}")))?;
         s.set_nodelay(true).ok();
         s.set_read_timeout(Some(Duration::from_secs(10))).ok();
         s.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -70,7 +79,9 @@ impl Scope {
 
 impl Instrument for Scope {
     fn cmd(&mut self, c: &str) -> Result<()> {
-        self.s.write_all(format!("{c}\n").as_bytes()).map_err(|e| err(format!("scope write: {e}")))
+        self.s
+            .write_all(format!("{c}\n").as_bytes())
+            .map_err(|e| err(format!("scope write: {e}")))
     }
     fn query(&mut self, c: &str) -> Result<String> {
         self.cmd(c)?;
@@ -82,7 +93,9 @@ impl Instrument for Scope {
         let mut b = [0u8; 1];
         let mut guard = 0;
         loop {
-            self.s.read_exact(&mut b).map_err(|e| err(format!("scope read: {e}")))?;
+            self.s
+                .read_exact(&mut b)
+                .map_err(|e| err(format!("scope read: {e}")))?;
             if b[0] == b'#' {
                 break;
             }
@@ -91,18 +104,30 @@ impl Instrument for Scope {
                 return Err(err("scope reply has no binary block"));
             }
         }
-        self.s.read_exact(&mut b).map_err(|e| err(format!("scope read: {e}")))?;
-        let nd = (b[0] as char).to_digit(10).ok_or_else(|| err("bad block header"))? as usize;
+        self.s
+            .read_exact(&mut b)
+            .map_err(|e| err(format!("scope read: {e}")))?;
+        let nd = (b[0] as char)
+            .to_digit(10)
+            .ok_or_else(|| err("bad block header"))? as usize;
         let mut len = vec![0u8; nd];
-        self.s.read_exact(&mut len).map_err(|e| err(format!("scope read: {e}")))?;
-        let n: usize = String::from_utf8_lossy(&len).parse().map_err(|_| err("bad block length"))?;
+        self.s
+            .read_exact(&mut len)
+            .map_err(|e| err(format!("scope read: {e}")))?;
+        let n: usize = String::from_utf8_lossy(&len)
+            .parse()
+            .map_err(|_| err("bad block length"))?;
         if n > 64_000_000 {
             return Err(err("block too large"));
         }
         let mut data = vec![0u8; n];
-        self.s.read_exact(&mut data).map_err(|e| err(format!("scope read: {e}")))?;
+        self.s
+            .read_exact(&mut data)
+            .map_err(|e| err(format!("scope read: {e}")))?;
         // Trailing 0x0A 0x0A, if the scope sends them.
-        self.s.set_read_timeout(Some(Duration::from_millis(60))).ok();
+        self.s
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .ok();
         let mut tail = [0u8; 2];
         let _ = self.s.read(&mut tail);
         self.s.set_read_timeout(Some(Duration::from_secs(10))).ok();
@@ -124,7 +149,17 @@ pub fn parse_num(s: &str) -> Option<f64> {
     let t = s.trim();
     let t = t.rsplit(|c: char| c == ' ' || c == ',').next().unwrap_or(t);
     let t = t.rsplit(':').next().unwrap_or(t);
-    let end = t.char_indices().find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-' || ((c == 'e' || c == 'E') && i > 0))).map(|(i, _)| i).unwrap_or(t.len());
+    let end = t
+        .char_indices()
+        .find(|&(i, c)| {
+            !(c.is_ascii_digit()
+                || c == '.'
+                || c == '+'
+                || c == '-'
+                || ((c == 'e' || c == 'E') && i > 0))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(t.len());
     let v: f64 = t[..end].parse().ok()?;
     let rest = &t[end..];
     let mult = match rest.chars().next() {
@@ -170,7 +205,11 @@ pub fn configure(i: &mut dyn Instrument) -> Result<()> {
         "WFSU SP,1,NP,0,FP,0",
     ] {
         i.cmd(c)?;
-        std::thread::sleep(Duration::from_millis(if c.starts_with("TRSE") { 250 } else { 60 }));
+        std::thread::sleep(Duration::from_millis(if c.starts_with("TRSE") {
+            250
+        } else {
+            60
+        }));
     }
     set_trigger_level(i, 8.0)?;
     Ok(())
@@ -181,7 +220,9 @@ pub fn configure(i: &mut dyn Instrument) -> Result<()> {
 /// probe attenuation (a 10x probe: sending 0.8 reads back 8 V), so the value sent
 /// is `volts / attenuation`. Falls back to unscaled variants if the readback disagrees.
 pub fn set_trigger_level(i: &mut dyn Instrument, volts: f64) -> Result<f64> {
-    let attn = parse_num(&i.query("C1:ATTN?")?).filter(|a| *a >= 0.1 && *a <= 10000.0).unwrap_or(1.0);
+    let attn = parse_num(&i.query("C1:ATTN?")?)
+        .filter(|a| *a >= 0.1 && *a <= 10000.0)
+        .unwrap_or(1.0);
     let scaled = volts / attn;
     let variants = [
         format!("C1:TRLV {scaled}V"),
@@ -199,7 +240,10 @@ pub fn set_trigger_level(i: &mut dyn Instrument, volts: f64) -> Result<f64> {
             _ => seen.push(format!("'{v}' -> '{r}'")),
         }
     }
-    Err(err(format!("scope would not take trigger level {volts} V: {}", seen.join("; "))))
+    Err(err(format!(
+        "scope would not take trigger level {volts} V: {}",
+        seen.join("; ")
+    )))
 }
 
 pub fn arm(i: &mut dyn Instrument) -> Result<()> {
@@ -242,11 +286,20 @@ pub fn fetch(i: &mut dyn Instrument) -> Result<Waveform> {
     if data.len() < 1000 {
         return Err(err(format!("scope returned only {} samples", data.len())));
     }
-    let sara = parse_num(&i.query("SARA?")?).filter(|s| *s > 0.0).unwrap_or(data.len() as f64 / (tdiv * 14.0));
+    let sara = parse_num(&i.query("SARA?")?)
+        .filter(|s| *s > 0.0)
+        .unwrap_or(data.len() as f64 / (tdiv * 14.0));
     let gain = vdiv / 25.0;
     // Two's-complement 8-bit codes.
-    let v: Vec<f32> = data.iter().map(|&b| ((b as i8) as f64 * gain - ofst) as f32).collect();
-    Ok(Waveform { t0: trdl - tdiv * 7.0, dt: 1.0 / sara, v })
+    let v: Vec<f32> = data
+        .iter()
+        .map(|&b| ((b as i8) as f64 * gain - ofst) as f32)
+        .collect();
+    Ok(Waveform {
+        t0: trdl - tdiv * 7.0,
+        dt: 1.0 / sara,
+        v,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -364,13 +417,6 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
             _ => groups.push(vec![e]),
         }
     }
-    let level_at = |t: f64| -> bool {
-        let idx = ((t - w.t0) / w.dt).round();
-        if idx < 0.0 || idx as usize >= n {
-            return true;
-        }
-        w.v[idx as usize] > l50
-    };
     let mut frames = vec![];
     for g in groups.iter().filter(|g| g.len() >= 3 && !g[0].1) {
         let iv: Vec<f64> = g.windows(2).map(|p| p[1].0 - p[0].0).collect();
@@ -379,30 +425,59 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
         if shorts.is_empty() {
             continue;
         }
-        let mm = |v: &[f64]| (v.iter().cloned().fold(f64::MAX, f64::min) * 1e6, v.iter().cloned().fold(0.0, f64::max) * 1e6);
-        let (short_us, long_us) = (mm(&shorts), if longs.is_empty() { (0.0, 0.0) } else { mm(&longs) });
+        let mm = |v: &[f64]| {
+            (
+                v.iter().cloned().fold(f64::MAX, f64::min) * 1e6,
+                v.iter().cloned().fold(0.0, f64::max) * 1e6,
+            )
+        };
+        let (short_us, long_us) = (
+            mm(&shorts),
+            if longs.is_empty() {
+                (0.0, 0.0)
+            } else {
+                mm(&longs)
+            },
+        );
         let te = median(&mut shorts);
         let t_bit = 2.0 * te;
         let t0 = g[0].0;
-        let last = g.last().unwrap().0;
-        let x = (last - t0) / t_bit;
-        let frac = x - x.floor();
-        let cells = if frac > 0.25 && frac < 0.75 { x.floor() as u32 + 1 } else { x.round() as u32 };
-        if cells < 2 || cells > 40 {
-            continue;
-        }
+        // Manchester decode on the mid-bit edges, re-synchronising on every
+        // edge so a transmitter whose bit period differs from 2 × the median
+        // half-bit (or asymmetric high/low halves) does not drift out of the
+        // bit cells. Rising mid-bit edge = 1, falling = 0.
+        let mut mid = t0 + te;
+        let mut cells = 0u32;
         let mut value = 0u32;
-        let ok = level_at(t0 + 0.75 * t_bit);
-        for k in 1..cells {
-            let b = level_at(t0 + (k as f64 + 0.75) * t_bit);
-            value = (value << 1) | b as u32;
+        let mut start_ok = false;
+        let mut last_mid = mid;
+        loop {
+            let win = 0.3 * t_bit;
+            let Some(e) = g
+                .iter()
+                .filter(|e| (e.0 - mid).abs() <= win)
+                .min_by(|a, b| (a.0 - mid).abs().partial_cmp(&(b.0 - mid).abs()).unwrap())
+            else {
+                break;
+            };
+            if cells == 0 {
+                start_ok = e.1;
+            } else {
+                value = (value << 1) | e.1 as u32;
+            }
+            cells += 1;
+            last_mid = e.0;
+            mid = e.0 + t_bit;
+            if cells > 40 {
+                break;
+            }
         }
-        if !ok {
+        if !start_ok || cells < 2 || cells > 40 {
             continue;
         }
         frames.push(FrameInfo {
             t_start: t0,
-            t_end: t0 + (cells as f64 + 2.0) * t_bit,
+            t_end: last_mid + 0.5 * t_bit + 2.0 * t_bit,
             bits: cells - 1,
             value,
             te_us: te * 1e6,
@@ -414,7 +489,12 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
             fall_us: g.iter().filter(|e| !e.1).map(|e| e.2 * 1e6).collect(),
         });
     }
-    Ok(Analysis { high, low, peak, frames })
+    Ok(Analysis {
+        high,
+        low,
+        peak,
+        frames,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +512,9 @@ pub struct Synth {
     pub rise_us: f64,
     /// (start time in s from the start of the window, data bits, value)
     pub frames: Vec<(f64, u32, u32)>,
+    /// Rising edges are delayed by this much (µs): low halves get longer,
+    /// high halves shorter, like a real transmitter seen at the 50 % level.
+    pub low_stretch_us: f64,
 }
 
 /// Build an ideal Manchester DALI waveform (idle high, bit 1 = low then high).
@@ -454,7 +537,8 @@ pub fn synth(sp: &Synth) -> Waveform {
         let mut prev = true;
         for (i, h) in halves.iter().enumerate() {
             if *h != prev {
-                ev.push((t0 + i as f64 * te, *h));
+                let d = if *h { sp.low_stretch_us * 1e-6 } else { 0.0 };
+                ev.push((t0 + i as f64 * te + d, *h));
                 prev = *h;
             }
         }
@@ -473,12 +557,20 @@ pub fn synth(sp: &Synth) -> Waveform {
             let prev = if k == 0 { true } else { ev[k - 1].1 };
             (ev[k].1, prev, ev[k].0)
         };
-        let f = if ramp > 0.0 { ((t - (tc - ramp / 2.0)) / ramp).clamp(0.0, 1.0) } else { 1.0 };
+        let f = if ramp > 0.0 {
+            ((t - (tc - ramp / 2.0)) / ramp).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let a = if level_prev { hi } else { lo };
         let b = if level_now { hi } else { lo };
         v.push(a + (b - a) * f as f32);
     }
-    Waveform { t0: -sp.trigger_at_s, dt: 1.0 / sp.fs, v }
+    Waveform {
+        t0: -sp.trigger_at_s,
+        dt: 1.0 / sp.fs,
+        v,
+    }
 }
 
 /// A scope that "captures" a synthetic forward frame plus the DUT's answer.
@@ -490,7 +582,11 @@ pub struct MockScope {
 
 impl MockScope {
     pub fn new(compliant: bool) -> Self {
-        Self { compliant, forward: 0x01FE30, answer: Some(0x44) }
+        Self {
+            compliant,
+            forward: 0x01FE30,
+            answer: Some(0x44),
+        }
     }
     fn waveform(&self) -> Waveform {
         let te = if self.compliant { 416.7 } else { 452.0 };
@@ -498,9 +594,26 @@ impl MockScope {
         let fwd_len = (1.0 + 24.0 + 2.0) * 2.0 * 416.7e-6;
         let mut frames = vec![(0.035, 24u32, self.forward)];
         if let Some(a) = self.answer {
-            frames.push((0.035 + fwd_len + 5.0 * 416.7e-6 * if self.compliant { 1.0 } else { 0.4 } + 4.0 * 416.7e-6, 8, a as u32));
+            frames.push((
+                0.035
+                    + fwd_len
+                    + 5.0 * 416.7e-6 * if self.compliant { 1.0 } else { 0.4 }
+                    + 4.0 * 416.7e-6,
+                8,
+                a as u32,
+            ));
         }
-        synth(&Synth { fs: 20e6, window_s: 0.07, trigger_at_s: 0.035, high: 16.0, low: 0.0, te_us: te, rise_us: rise, frames })
+        synth(&Synth {
+            fs: 20e6,
+            window_s: 0.07,
+            trigger_at_s: 0.035,
+            high: 16.0,
+            low: 0.0,
+            te_us: te,
+            rise_us: rise,
+            frames,
+            low_stretch_us: 0.0,
+        })
     }
 }
 
@@ -523,7 +636,10 @@ impl Instrument for MockScope {
     }
     fn query_block(&mut self, _c: &str) -> Result<Vec<u8>> {
         let w = self.waveform();
-        Ok(w.v.iter().map(|&v| ((v as f64 * 25.0 / 5.0).round().clamp(-127.0, 127.0) as i8) as u8).collect())
+        Ok(w.v
+            .iter()
+            .map(|&v| ((v as f64 * 25.0 / 5.0).round().clamp(-127.0, 127.0) as i8) as u8)
+            .collect())
     }
     fn on_transaction(&mut self, forward: u32, answer: Option<u8>) {
         self.forward = forward;

@@ -94,7 +94,10 @@ impl Gear {
     fn new(short: Option<u8>, types: Vec<u8>, random: u32, serial: u64) -> Self {
         Self {
             short,
-            s: Search { random, ..Default::default() },
+            s: Search {
+                random,
+                ..Default::default()
+            },
             types,
             next_type: 0,
             actual: 0,
@@ -149,7 +152,11 @@ impl Gear {
         if l == 255 {
             return;
         }
-        self.actual = if l == 0 { 0 } else { l.clamp(self.min, self.max) };
+        self.actual = if l == 0 {
+            0
+        } else {
+            l.clamp(self.min, self.max)
+        };
         if self.actual > 0 {
             self.last_active = self.actual;
         }
@@ -206,14 +213,18 @@ struct Device {
 }
 
 impl Device {
-    /// 62386-103 resetState: every resettable variable holds its reset value.
-    fn is_reset(&self, dtr: [u8; 3]) -> bool {
-        dtr == [0; 3]
-            && self.s.random == 0xFF_FFFF
+    /// 62386-103:2022 9.17.2 bit 6: every NVM variable with a reset value
+    /// holds it (RAM variables such as DTRs and quiescent mode do not count).
+    fn is_reset(&self) -> bool {
+        self.s.random == 0xFF_FFFF
             && self.groups == 0
-            && !self.quiescent
             && self.instances.iter().all(|i| {
-                i.scheme == 0 && i.filter == 0x03 && i.priority == 4 && i.pgroup == 255 && i.g1 == 255 && i.g2 == 255 && i.enabled
+                i.scheme == 0
+                    && i.filter == 0x03
+                    && i.priority == 4
+                    && i.pgroup == 255
+                    && i.g1 == 255
+                    && i.g2 == 255
             })
     }
 
@@ -310,7 +321,11 @@ impl Sim {
             gear_search: 0xFF_FFFF,
             dev_search: 0xFF_FFFF,
             edt: None,
-            settings: Settings { mode: 0, event_filter: 0x10, hardware: 0 },
+            settings: Settings {
+                mode: 0,
+                event_filter: 0x10,
+                hardware: 0,
+            },
             start: now,
             next_id: 0,
             bus_free: now,
@@ -367,7 +382,10 @@ impl Sim {
     fn sensor(short: Option<u8>, random: u32, serial: u64) -> Device {
         Device {
             short,
-            s: Search { random, ..Default::default() },
+            s: Search {
+                random,
+                ..Default::default()
+            },
             app_enabled: false,
             power_cycle_notify: false,
             groups: 0,
@@ -416,7 +434,11 @@ impl Sim {
 
     fn push(&mut self, at: Instant, cmd: u8, data: Vec<u8>) {
         let bytes = Packet::new(cmd, data).encode();
-        let pos = self.out.iter().position(|(t, _)| *t > at).unwrap_or(self.out.len());
+        let pos = self
+            .out
+            .iter()
+            .position(|(t, _)| *t > at)
+            .unwrap_or(self.out.len());
         self.out.insert(pos, (at, bytes));
     }
 
@@ -468,7 +490,11 @@ impl Sim {
     /// Reserve the bus for a forward frame; returns its end time.
     fn reserve(&mut self, now: Instant, bits: u8, priority: u8) -> (Instant, Instant) {
         let gap = Duration::from_micros(13_500 + priority as u64 * 1_100);
-        let start = if self.bus_free + gap > now { self.bus_free + gap } else { now + Duration::from_micros(500) };
+        let start = if self.bus_free + gap > now {
+            self.bus_free + gap
+        } else {
+            now + Duration::from_micros(500)
+        };
         let end = start + frame_dur(bits);
         self.bus_free = end;
         (start, end)
@@ -539,10 +565,22 @@ impl Sim {
                     Some(_) if !self.powered() => self.push(at, r, vec![1]),
                     Some(fr) if !fr.is_empty() => {
                         let first = self.next_id;
-                        self.push(at, r, if self.short_ack { vec![first] } else { vec![first, fr.len() as u8] });
+                        self.push(
+                            at,
+                            r,
+                            if self.short_ack {
+                                vec![first]
+                            } else {
+                                vec![first, fr.len() as u8]
+                            },
+                        );
                         for (bits, mode, value) in fr {
                             let id = self.next_id;
-                            self.next_id = if self.next_id >= 254 { 0 } else { self.next_id + 1 };
+                            self.next_id = if self.next_id >= 254 {
+                                0
+                            } else {
+                                self.next_id + 1
+                            };
                             self.transmit(now, id, bits, mode, value);
                         }
                     }
@@ -732,7 +770,11 @@ impl Sim {
                 0xB5 => self.gear_search = (search & 0xFFFF00) | d as u32,
                 0xB7 => self.gear.iter_mut().for_each(|g| {
                     if g.s.initialise && g.s.random == search {
-                        g.short = if d == 0xFF { None } else { Some((d >> 1) & 0x3F) };
+                        g.short = if d == 0xFF {
+                            None
+                        } else {
+                            Some((d >> 1) & 0x3F)
+                        };
                     }
                 }),
                 0xB9 => {
@@ -753,7 +795,8 @@ impl Sim {
             }
             return Self::collect(answers);
         }
-        let config = (a & 1 == 1) && ((0x20..=0x81).contains(&d) || (edt == Some(6) && (0xE0..=0xE4).contains(&d)));
+        let config = (a & 1 == 1)
+            && ((0x20..=0x81).contains(&d) || (edt == Some(6) && (0xE0..=0xE4).contains(&d)));
         if config && !self.is_config(16, v, t, true) {
             return Answer::None;
         }
@@ -857,7 +900,11 @@ impl Sim {
                     None
                 }
                 0x80 => {
-                    g.short = if dtr[0] == 0xFF { None } else { Some((dtr[0] >> 1) & 0x3F) };
+                    g.short = if dtr[0] == 0xFF {
+                        None
+                    } else {
+                        Some((dtr[0] >> 1) & 0x3F)
+                    };
                     None
                 }
                 0x90 => Some(g.status()),
@@ -898,7 +945,11 @@ impl Sim {
                 0xC3 => Some((g.s.random >> 8) as u8),
                 0xC4 => Some(g.s.random as u8),
                 0xC5 => {
-                    let r = if dtr[1] == 0 { g.bank0.get(dtr[0] as usize).copied() } else { None };
+                    let r = if dtr[1] == 0 {
+                        g.bank0.get(dtr[0] as usize).copied()
+                    } else {
+                        None
+                    };
                     self.dtr[0] = self.dtr[0].wrapping_add(1);
                     r
                 }
@@ -1020,7 +1071,11 @@ impl Sim {
             self.dtr[1] = o;
             return Answer::None;
         }
-        let config = if i == 0xFE { o <= 0x21 } else { (0x61..=0x68).contains(&o) || (0x21..=0x23).contains(&o) };
+        let config = if i == 0xFE {
+            o <= 0x21
+        } else {
+            (0x61..=0x68).contains(&o) || (0x21..=0x23).contains(&o)
+        };
         if config && !self.is_config(24, v, t, true) {
             return Answer::None;
         }
@@ -1035,7 +1090,11 @@ impl Sim {
                 let yes = |b: bool| if b { Some(0xFF) } else { None };
                 let r = match o {
                     0x14 => {
-                        d.short = if dtr[0] == 0xFF { None } else { Some(dtr[0] & 0x3F) };
+                        d.short = if dtr[0] == 0xFF {
+                            None
+                        } else {
+                            Some(dtr[0] & 0x3F)
+                        };
                         None
                     }
                     0x16 => {
@@ -1091,7 +1150,7 @@ impl Sim {
                     0x30 => Some(
                         if d.short.is_none() { 0x04 } else { 0 }
                             | if d.quiescent { 0x02 } else { 0 }
-                            | if d.strict && d.is_reset(dtr) { 0x40 } else { 0 },
+                            | if d.strict && d.is_reset() { 0x40 } else { 0 },
                     ),
                     0x31 | 0x32 => None,
                     0x33 => yes(d.short.is_none()),
@@ -1104,7 +1163,11 @@ impl Sim {
                     0x3A => Some((d.s.random >> 8) as u8),
                     0x3B => Some(d.s.random as u8),
                     0x3C => {
-                        let r = if dtr[1] == 0 && !(d.strict && dtr[0] == 1) { d.bank0.get(dtr[0] as usize).copied() } else { None };
+                        let r = if dtr[1] == 0 && !(d.strict && dtr[0] == 1) {
+                            d.bank0.get(dtr[0] as usize).copied()
+                        } else {
+                            None
+                        };
                         self.dtr[0] = self.dtr[0].wrapping_add(1);
                         r
                     }
@@ -1121,7 +1184,7 @@ impl Sim {
                             None
                         }
                     }
-                    0x48 if d.strict => yes(d.is_reset(dtr)),
+                    0x48 if d.strict => yes(d.is_reset()),
                     0x48 => None,
                     _ => None,
                 };
@@ -1185,7 +1248,15 @@ impl Sim {
                         None
                     }
                     0x68 => {
-                        inst.filter = (dtr[0] as u32 | (dtr[1] as u32) << 8 | (dtr[2] as u32) << 16) & if strict { 0x1F } else { u32::MAX };
+                        if strict {
+                            // 303: one byte, out-of-range values are ignored.
+                            if dtr[0] <= 0x1F {
+                                inst.filter = dtr[0] as u32;
+                            }
+                        } else {
+                            inst.filter =
+                                dtr[0] as u32 | (dtr[1] as u32) << 8 | (dtr[2] as u32) << 16;
+                        }
                         None
                     }
                     0x80 => Some(inst.itype),
@@ -1201,6 +1272,7 @@ impl Sim {
                     0x8C => Some(inst.value as u8),
                     0x8D => None,
                     0x90 => Some(inst.filter as u8),
+                    0x91 | 0x92 if strict => None,
                     0x91 => Some((inst.filter >> 8) as u8),
                     0x92 => Some((inst.filter >> 16) as u8),
                     _ => None,
@@ -1250,7 +1322,11 @@ fn parse_frames(p: &Packet) -> Option<Vec<(u8, u8, u32)>> {
                 if c.len() != 4 {
                     return None;
                 }
-                out.push((24, c[0], (c[1] as u32) << 16 | (c[2] as u32) << 8 | c[3] as u32));
+                out.push((
+                    24,
+                    c[0],
+                    (c[1] as u32) << 16 | (c[2] as u32) << 8 | c[3] as u32,
+                ));
             }
         }
         _ => {
@@ -1274,7 +1350,11 @@ pub struct SimLink {
 
 impl SimLink {
     pub fn new(sim: Sim) -> Self {
-        Self { sim, dec: Decoder::new(), pending: Vec::new() }
+        Self {
+            sim,
+            dec: Decoder::new(),
+            pending: Vec::new(),
+        }
     }
 
     /// Feed host->interface bytes.

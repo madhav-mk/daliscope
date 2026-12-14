@@ -22,7 +22,9 @@ fn main() {
             }
             DongleEvent::Record(r) => println!(
                 "{:>10} {:>7} {:<4} {:<9} {:<10} {:<40} {}",
-                r.bus_us.map(|u| format!("{:.1}", u as f64 / 1000.0)).unwrap_or_default(),
+                r.bus_us
+                    .map(|u| format!("{:.1}", u as f64 / 1000.0))
+                    .unwrap_or_default(),
                 r.delta_ms.map(|d| format!("+{d:.1}")).unwrap_or_default(),
                 format!("{:?}", r.dir).to_uppercase(),
                 r.raw,
@@ -36,7 +38,11 @@ fn main() {
 
 fn serde_json_lite(s: &dali_core::ConnState) -> String {
     match s {
-        dali_core::ConnState::Connected { info } => format!("connected {} ({})", dali_core::dongle::display_name(info), info.port),
+        dali_core::ConnState::Connected { info } => format!(
+            "connected {} ({})",
+            dali_core::dongle::display_name(info),
+            info.port
+        ),
         other => format!("{other:?}"),
     }
 }

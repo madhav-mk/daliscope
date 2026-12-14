@@ -45,7 +45,9 @@ impl SerialLink {
             .open()
             .map_err(|e| match e.kind {
                 serialport::ErrorKind::Io(k) => io::Error::new(k, e.description),
-                serialport::ErrorKind::NoDevice => io::Error::new(io::ErrorKind::NotFound, e.description),
+                serialport::ErrorKind::NoDevice => {
+                    io::Error::new(io::ErrorKind::NotFound, e.description)
+                }
                 _ => io::Error::other(e.description),
             })?;
         let _ = p.write_data_terminal_ready(true);
@@ -57,9 +59,16 @@ impl SerialLink {
 impl Link for SerialLink {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf) {
-            Ok(0) => Err(friendly_io(io::Error::new(io::ErrorKind::BrokenPipe, "port closed"))),
+            Ok(0) => Err(friendly_io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "port closed",
+            ))),
             Ok(n) => Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(e)
+                if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock =>
+            {
+                Ok(0)
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
             Err(e) => Err(friendly_io(e)),
         }
@@ -73,8 +82,10 @@ impl Link for SerialLink {
 /// Unplugging a USB CDC device surfaces as EIO / ENXIO / EPIPE depending on
 /// the OS; report all of them the same way.
 fn friendly_io(e: io::Error) -> io::Error {
-    let unplugged = matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected | io::ErrorKind::UnexpectedEof)
-        || matches!(e.raw_os_error(), Some(5) | Some(6) | Some(19));
+    let unplugged = matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected | io::ErrorKind::UnexpectedEof
+    ) || matches!(e.raw_os_error(), Some(5) | Some(6) | Some(19));
     if unplugged {
         io::Error::new(io::ErrorKind::BrokenPipe, "interface unplugged")
     } else {
@@ -122,9 +133,15 @@ pub enum ConnState {
         /// Why a candidate couldn't be used (permissions, port busy, ...).
         hint: Option<String>,
     },
-    Probing { port: String },
-    Connected { info: DongleInfo },
-    Disconnected { reason: String },
+    Probing {
+        port: String,
+    },
+    Connected {
+        info: DongleInfo,
+    },
+    Disconnected {
+        reason: String,
+    },
     Stopped,
 }
 
@@ -135,7 +152,10 @@ pub enum DongleEvent {
     Record(BusRecord),
     /// Periodic line/interface health, about once a second while connected.
     Diag(Diag),
-    Log { level: String, message: String },
+    Log {
+        level: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,7 +257,10 @@ impl Conn {
             out,
             alive: AtomicBool::new(true),
             pending: Mutex::new(HashMap::new()),
-            frames: Mutex::new(FrameTrack { waiters: HashMap::new(), recent: VecDeque::new() }),
+            frames: Mutex::new(FrameTrack {
+                waiters: HashMap::new(),
+                recent: VecDeque::new(),
+            }),
             macro_subs: Mutex::new(Vec::new()),
             req_lock: Mutex::new(()),
             dead_reason: Mutex::new(None),
@@ -275,7 +298,11 @@ impl Conn {
         }
         let _g = self.req_lock.lock();
         let (tx, rx) = bounded(1);
-        self.pending.lock().entry(cmd::response(command)).or_default().push_back(tx);
+        self.pending
+            .lock()
+            .entry(cmd::response(command))
+            .or_default()
+            .push_back(tx);
         self.out
             .send(Packet::new(command, data).encode())
             .map_err(|_| DongleError::NotConnected)?;
@@ -296,7 +323,12 @@ impl Conn {
         if p.cmd == cmd::EVENT {
             self.events_rx.fetch_add(1, Ordering::Relaxed);
             let f = self.event_filter.load(Ordering::Relaxed);
-            let mut ev = event::parse_with(&p.data, f & Settings::F_TICK == 0, f & Settings::F_LINE == 0, self.layouts.load(Ordering::Relaxed))?;
+            let mut ev = event::parse_with(
+                &p.data,
+                f & Settings::F_TICK == 0,
+                f & Settings::F_LINE == 0,
+                self.layouts.load(Ordering::Relaxed),
+            )?;
             if let EventKind::Sent { id, bits, value } = &mut ev.kind {
                 if let Some((eb, ev_value)) = self.expected.lock().remove(id) {
                     if eb == *bits {
@@ -310,7 +342,11 @@ impl Conn {
                 let mut f = self.frames.lock();
                 let now = Instant::now();
                 f.recent.push_back((id, ev.kind.clone(), now));
-                while f.recent.len() > 256 || f.recent.front().is_some_and(|r| now - r.2 > Duration::from_secs(3)) {
+                while f.recent.len() > 256
+                    || f.recent
+                        .front()
+                        .is_some_and(|r| now - r.2 > Duration::from_secs(3))
+                {
                     f.recent.pop_front();
                 }
                 if let Some(w) = f.waiters.get(&id) {
@@ -319,9 +355,14 @@ impl Conn {
             }
             if matches!(
                 ev.kind,
-                EventKind::MacroIntermediate { .. } | EventKind::MacroError { .. } | EventKind::MacroSuccess { .. } | EventKind::MacroStopped { .. }
+                EventKind::MacroIntermediate { .. }
+                    | EventKind::MacroError { .. }
+                    | EventKind::MacroSuccess { .. }
+                    | EventKind::MacroStopped { .. }
             ) {
-                self.macro_subs.lock().retain(|s| s.send(ev.kind.clone()).is_ok());
+                self.macro_subs
+                    .lock()
+                    .retain(|s| s.send(ev.kind.clone()).is_ok());
             }
             return Some(ev);
         }
@@ -334,7 +375,14 @@ impl Conn {
     }
 
     /// Queue one DALI frame and wait until it completes on the bus.
-    pub fn transact(&self, line: u8, bits: u8, value: u32, mode: TxMode, timeout: Duration) -> Result<FrameResult> {
+    pub fn transact(
+        &self,
+        line: u8,
+        bits: u8,
+        value: u32,
+        mode: TxMode,
+        timeout: Duration,
+    ) -> Result<FrameResult> {
         let p = luba::add_frame(line, bits, value, mode);
         let asked = Instant::now();
         let resp = self.request(p.cmd, p.data, Duration::from_millis(500))?;
@@ -410,9 +458,15 @@ impl Conn {
                     EventKind::Answer { value, .. } => return Ok(FrameResult::Answer(value)),
                     EventKind::AnswerNo { .. } => return Ok(FrameResult::NoAnswer),
                     EventKind::AnswerCollision { .. } => return Ok(FrameResult::Collision),
-                    EventKind::SendCollision { .. } => return Err(DongleError::Bus("collision while sending".into())),
-                    EventKind::SendBusError { .. } => return Err(DongleError::Bus("bus error while sending".into())),
-                    EventKind::SendTimeout { .. } => return Err(DongleError::Bus("send timeout (bus busy?)".into())),
+                    EventKind::SendCollision { .. } => {
+                        return Err(DongleError::Bus("collision while sending".into()))
+                    }
+                    EventKind::SendBusError { .. } => {
+                        return Err(DongleError::Bus("bus error while sending".into()))
+                    }
+                    EventKind::SendTimeout { .. } => {
+                        return Err(DongleError::Bus("send timeout (bus busy?)".into()))
+                    }
                     _ => {}
                 }
             }
@@ -464,7 +518,13 @@ impl Conn {
     fn frame_reported(&self, id: u8, since: Instant, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         loop {
-            if self.frames.lock().recent.iter().any(|(rid, _, t)| *rid == id && *t >= since) {
+            if self
+                .frames
+                .lock()
+                .recent
+                .iter()
+                .any(|(rid, _, t)| *rid == id && *t >= since)
+            {
                 return true;
             }
             if Instant::now() >= deadline || !self.is_alive() {
@@ -521,7 +581,10 @@ impl Dongle {
         let (tx, rx) = unbounded();
         let inner = Arc::new(Inner {
             conn: Mutex::new(None),
-            state: Mutex::new(ConnState::Searching { candidates: vec![], hint: None }),
+            state: Mutex::new(ConnState::Searching {
+                candidates: vec![],
+                hint: None,
+            }),
             info: Mutex::new(None),
             events: tx,
             cfg: Mutex::new(cfg),
@@ -541,14 +604,25 @@ impl Dongle {
 
     /// Start connected to a specific simulated bus (tests, demos).
     pub fn start_with_sim(sim: crate::sim::Sim) -> (Self, Receiver<DongleEvent>) {
-        let (d, rx) = Self::start(ManagerConfig { paused: true, ..Default::default() });
+        let (d, rx) = Self::start(ManagerConfig {
+            paused: true,
+            ..Default::default()
+        });
         *d.inner.sim_override.lock() = Some(sim);
-        d.set_config(ManagerConfig { simulate: true, ..Default::default() });
+        d.set_config(ManagerConfig {
+            simulate: true,
+            ..Default::default()
+        });
         (d, rx)
     }
 
     pub fn conn(&self) -> Result<Arc<Conn>> {
-        self.inner.conn.lock().clone().filter(|c| c.is_alive()).ok_or(DongleError::NotConnected)
+        self.inner
+            .conn
+            .lock()
+            .clone()
+            .filter(|c| c.is_alive())
+            .ok_or(DongleError::NotConnected)
     }
 
     pub fn state(&self) -> ConnState {
@@ -566,7 +640,9 @@ impl Dongle {
     pub fn set_config(&self, cfg: ManagerConfig) {
         let changed_target = {
             let old = self.inner.cfg.lock();
-            old.simulate != cfg.simulate || old.pinned_port != cfg.pinned_port || old.paused != cfg.paused
+            old.simulate != cfg.simulate
+                || old.pinned_port != cfg.pinned_port
+                || old.paused != cfg.paused
         };
         *self.inner.cfg.lock() = cfg;
         if changed_target {
@@ -593,12 +669,15 @@ impl Dongle {
     }
 
     pub fn transact(&self, bits: u8, value: u32, mode: TxMode) -> Result<FrameResult> {
-        let timeout = if mode.wait_response { 400 } else { 300 } + if mode.send_twice { 150 } else { 0 };
-        self.conn()?.transact(0, bits, value, mode, Duration::from_millis(timeout))
+        let timeout =
+            if mode.wait_response { 400 } else { 300 } + if mode.send_twice { 150 } else { 0 };
+        self.conn()?
+            .transact(0, bits, value, mode, Duration::from_millis(timeout))
     }
 
     pub fn request(&self, command: u8, data: Vec<u8>) -> Result<Vec<u8>> {
-        self.conn()?.request(command, data, Duration::from_millis(800))
+        self.conn()?
+            .request(command, data, Duration::from_millis(800))
     }
 
     pub fn write_settings(&self, s: Settings) -> Result<Settings> {
@@ -656,7 +735,10 @@ fn emit_record(inner: &Inner, mut rec: BusRecord) {
 fn log(inner: &Inner, level: &str, message: impl Into<String>) {
     let message = message.into();
     log::info!("{message}");
-    let _ = inner.events.send(DongleEvent::Log { level: level.into(), message });
+    let _ = inner.events.send(DongleEvent::Log {
+        level: level.into(),
+        message,
+    });
 }
 
 fn set_state(inner: &Inner, s: ConnState) {
@@ -676,12 +758,26 @@ pub fn list_ports() -> Vec<PortCandidate> {
             }
         }
         let (vid, pid, product, serial) = match &p.port_type {
-            serialport::SerialPortType::UsbPort(u) => (Some(u.vid), Some(u.pid), u.product.clone(), u.serial_number.clone()),
+            serialport::SerialPortType::UsbPort(u) => (
+                Some(u.vid),
+                Some(u.pid),
+                u.product.clone(),
+                u.serial_number.clone(),
+            ),
             _ => (None, None, None, None),
         };
         let lunatone = vid == Some(LUNATONE_VID)
-            || product.as_deref().is_some_and(|s| s.to_ascii_uppercase().contains("DALI"));
-        out.push(PortCandidate { path: p.port_name, vid, pid, product, serial, lunatone });
+            || product
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_uppercase().contains("DALI"));
+        out.push(PortCandidate {
+            path: p.port_name,
+            vid,
+            pid,
+            product,
+            serial,
+            lunatone,
+        });
     }
     out
 }
@@ -712,21 +808,22 @@ fn manager_loop(inner: Arc<Inner>) {
                 if last_heartbeat.elapsed() > Duration::from_millis(1000) {
                     last_heartbeat = Instant::now();
                     let quiet = c.last_rx.lock().elapsed() > Duration::from_millis(1500);
-                    let line = match c.request(cmd::READ_STATUS, vec![0], Duration::from_millis(600)) {
-                        Ok(d) => {
-                            hb_failures = 0;
-                            LineStatus::parse(&d)
-                        }
-                        Err(_) => {
-                            if quiet {
-                                hb_failures += 1;
-                                if hb_failures >= 3 {
-                                    c.kill("interface stopped responding");
-                                }
+                    let line =
+                        match c.request(cmd::READ_STATUS, vec![0], Duration::from_millis(600)) {
+                            Ok(d) => {
+                                hb_failures = 0;
+                                LineStatus::parse(&d)
                             }
-                            None
-                        }
-                    };
+                            Err(_) => {
+                                if quiet {
+                                    hb_failures += 1;
+                                    if hb_failures >= 3 {
+                                        c.kill("interface stopped responding");
+                                    }
+                                }
+                                None
+                            }
+                        };
                     if let Some(l) = line {
                         if last_voltage_error != Some(l.bus_voltage_error) {
                             if l.bus_voltage_error {
@@ -750,7 +847,12 @@ fn manager_loop(inner: Arc<Inner>) {
                             emit_record(&inner, rec);
                         }
                     }
-                    let settings = inner.info.lock().as_ref().map(|i| i.settings).unwrap_or_default();
+                    let settings = inner
+                        .info
+                        .lock()
+                        .as_ref()
+                        .map(|i| i.settings)
+                        .unwrap_or_default();
                     let _ = inner.events.send(DongleEvent::Diag(Diag {
                         line,
                         events: c.events_rx.load(Ordering::Relaxed),
@@ -763,11 +865,22 @@ fn manager_loop(inner: Arc<Inner>) {
                 }
             }
             Some(c) => {
-                let reason = c.dead_reason.lock().clone().unwrap_or_else(|| "connection lost".into());
+                let reason = c
+                    .dead_reason
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| "connection lost".into());
                 *inner.conn.lock() = None;
                 *inner.info.lock() = None;
-                log(&inner, "warn", format!("Disconnected from {}: {reason}", c.port));
-                let rec = inner.monitor.lock().note(&format!("Interface disconnected ({reason})"));
+                log(
+                    &inner,
+                    "warn",
+                    format!("Disconnected from {}: {reason}", c.port),
+                );
+                let rec = inner
+                    .monitor
+                    .lock()
+                    .note(&format!("Interface disconnected ({reason})"));
                 emit_record(&inner, rec);
                 set_state(&inner, ConnState::Disconnected { reason });
                 failed.remove(&c.port);
@@ -780,7 +893,12 @@ fn manager_loop(inner: Arc<Inner>) {
                 let cfg = inner.cfg.lock().clone();
                 if cfg.paused {
                     if !matches!(*inner.state.lock(), ConnState::Disconnected { .. }) {
-                        set_state(&inner, ConnState::Disconnected { reason: "auto-connect paused".into() });
+                        set_state(
+                            &inner,
+                            ConnState::Disconnected {
+                                reason: "auto-connect paused".into(),
+                            },
+                        );
                     }
                 } else if cfg.simulate {
                     try_sim(&inner);
@@ -801,23 +919,46 @@ fn manager_loop(inner: Arc<Inner>) {
                     }
                     let names: Vec<String> = cands.iter().map(|c| c.0.clone()).collect();
                     let stale = match &*inner.state.lock() {
-                        ConnState::Searching { candidates, hint: h } => candidates != &names || h != &hint,
+                        ConnState::Searching {
+                            candidates,
+                            hint: h,
+                        } => candidates != &names || h != &hint,
                         _ => true,
                     };
                     if !announced_search || stale {
-                        set_state(&inner, ConnState::Searching { candidates: names.clone(), hint: hint.clone() });
+                        set_state(
+                            &inner,
+                            ConnState::Searching {
+                                candidates: names.clone(),
+                                hint: hint.clone(),
+                            },
+                        );
                         announced_search = true;
                     }
                     for (path, enumerated, pc) in cands {
-                        let backoff = if pc.as_ref().is_some_and(|p| p.lunatone) { 2 } else { 6 };
-                        if failed.get(&path).is_some_and(|t| t.elapsed() < Duration::from_secs(backoff)) {
+                        let backoff = if pc.as_ref().is_some_and(|p| p.lunatone) {
+                            2
+                        } else {
+                            6
+                        };
+                        if failed
+                            .get(&path)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(backoff))
+                        {
                             continue;
                         }
                         set_state(&inner, ConnState::Probing { port: path.clone() });
                         match SerialLink::open(&path) {
                             Ok(link) => {
                                 let lunatone = pc.as_ref().is_some_and(|p| p.lunatone);
-                                if connect(&inner, Box::new(link), path.clone(), enumerated, pc, false) {
+                                if connect(
+                                    &inner,
+                                    Box::new(link),
+                                    path.clone(),
+                                    enumerated,
+                                    pc,
+                                    false,
+                                ) {
                                     failed.clear();
                                     hint = None;
                                     hb_failures = 0;
@@ -848,8 +989,16 @@ fn manager_loop(inner: Arc<Inner>) {
                             }
                         }
                     }
-                    if inner.conn.lock().is_none() && matches!(*inner.state.lock(), ConnState::Probing { .. }) {
-                        set_state(&inner, ConnState::Searching { candidates: names, hint: hint.clone() });
+                    if inner.conn.lock().is_none()
+                        && matches!(*inner.state.lock(), ConnState::Probing { .. })
+                    {
+                        set_state(
+                            &inner,
+                            ConnState::Searching {
+                                candidates: names,
+                                hint: hint.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -859,17 +1008,31 @@ fn manager_loop(inner: Arc<Inner>) {
 }
 
 fn try_sim(inner: &Arc<Inner>) {
-    set_state(inner, ConnState::Probing { port: "simulator".into() });
+    set_state(
+        inner,
+        ConnState::Probing {
+            port: "simulator".into(),
+        },
+    );
     let sim = inner.sim_override.lock().take().unwrap_or_else(|| {
         // DALISCOPE_SIM_NO_PSU=1 simulates a bus with no power supply.
         let mut s = crate::sim::Sim::demo();
         // DALISCOPE_SIM_LE=1 reports frames least-significant byte first.
         s.payload_le = std::env::var_os("DALISCOPE_SIM_LE").is_some();
-        if std::env::var_os("DALISCOPE_SIM_NO_PSU").is_some() { s.without_psu() } else { s }
+        if std::env::var_os("DALISCOPE_SIM_NO_PSU").is_some() {
+            s.without_psu()
+        } else {
+            s
+        }
     });
     let link = crate::sim::SimLink::new(sim);
     if !connect(inner, Box::new(link), "simulator".into(), false, None, true) {
-        set_state(inner, ConnState::Disconnected { reason: "simulator failed to start".into() });
+        set_state(
+            inner,
+            ConnState::Disconnected {
+                reason: "simulator failed to start".into(),
+            },
+        );
     }
 }
 
@@ -927,7 +1090,8 @@ fn connect(
                         for p in dec.push(&buf[..n]) {
                             handle_packet(&i2, &c2, p, &probing);
                         }
-                        c2.bad_packets.store(dec.stats.checksum_errors, Ordering::Relaxed);
+                        c2.bad_packets
+                            .store(dec.stats.checksum_errors, Ordering::Relaxed);
                     }
                     Err(e) => {
                         c2.kill(format!("{e}"));
@@ -941,7 +1105,11 @@ fn connect(
     // Probe: QUERY DEVICE DESCRIPTOR, twice.
     let mut desc = None;
     for _ in 0..2 {
-        if let Ok(d) = conn.request(cmd::QUERY_DEVICE_DESCRIPTOR, vec![], Duration::from_millis(500)) {
+        if let Ok(d) = conn.request(
+            cmd::QUERY_DEVICE_DESCRIPTOR,
+            vec![],
+            Duration::from_millis(500),
+        ) {
             desc = DeviceDescriptor::parse(&d);
             if desc.is_some() {
                 break;
@@ -969,17 +1137,23 @@ fn connect(
         .ok()
         .and_then(|d| Settings::parse(&d))
         .unwrap_or_default();
-    conn.event_filter.store(settings.event_filter, Ordering::Relaxed);
+    conn.event_filter
+        .store(settings.event_filter, Ordering::Relaxed);
     // We need every event, with tick and line, to drive the monitor.
     if settings.event_filter != 0 {
         let mut want = settings;
         want.event_filter = 0;
         let _ = conn.request(cmd::SETTINGS, want.bytes().to_vec(), t);
         // Read back rather than trusting the write's echo.
-        if let Some(s) = conn.request(cmd::SETTINGS, vec![], t).ok().and_then(|d| Settings::parse(&d)) {
+        if let Some(s) = conn
+            .request(cmd::SETTINGS, vec![], t)
+            .ok()
+            .and_then(|d| Settings::parse(&d))
+        {
             settings = s;
         }
-        conn.event_filter.store(settings.event_filter, Ordering::Relaxed);
+        conn.event_filter
+            .store(settings.event_filter, Ordering::Relaxed);
     }
     let events_note = settings.events_blocked().then(|| {
         format!(
@@ -1006,8 +1180,15 @@ fn connect(
     };
     *inner.info.lock() = Some(info.clone());
     *inner.conn.lock() = Some(conn);
-    log(inner, "info", format!("Connected to {} on {port}", display_name(&info)));
-    let rec = inner.monitor.lock().note(&format!("Interface connected: {} ({port})", display_name(&info)));
+    log(
+        inner,
+        "info",
+        format!("Connected to {} on {port}", display_name(&info)),
+    );
+    let rec = inner.monitor.lock().note(&format!(
+        "Interface connected: {} ({port})",
+        display_name(&info)
+    ));
     emit_record(inner, rec);
     if let Some(n) = events_note {
         log(inner, "warn", n.clone());
@@ -1032,7 +1213,10 @@ pub fn display_name(i: &DongleInfo) -> String {
 }
 
 fn handle_packet(inner: &Inner, conn: &Conn, p: Packet, probing_done: &AtomicBool) {
-    if probing_done.load(Ordering::Relaxed) && p.cmd != cmd::response(cmd::READ_STATUS) && inner.cfg.lock().raw_log {
+    if probing_done.load(Ordering::Relaxed)
+        && p.cmd != cmd::response(cmd::READ_STATUS)
+        && inner.cfg.lock().raw_log
+    {
         let rec = inner.monitor.lock().raw(false, p.cmd, &p.data);
         emit_record(inner, rec);
     }

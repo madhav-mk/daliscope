@@ -83,7 +83,11 @@ impl TickClock {
             let period = 65_536 * self.tick_us;
             let raw = tick.wrapping_sub(lt) as u64 * self.tick_us;
             let host = now.saturating_duration_since(lh).as_micros() as u64;
-            let wraps = if host > raw + period / 2 { ((host - raw) as f64 / period as f64).round() as u64 } else { 0 };
+            let wraps = if host > raw + period / 2 {
+                ((host - raw) as f64 / period as f64).round() as u64
+            } else {
+                0
+            };
             self.total_us += raw + wraps * period;
         }
         self.last = Some((tick, now));
@@ -106,14 +110,20 @@ impl Default for Monitor {
 }
 
 fn now_ms() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 impl Monitor {
     pub fn new() -> Self {
         Self {
             ann: Annotator::new(),
-            clock: TickClock { tick_us: 100, ..Default::default() },
+            clock: TickClock {
+                tick_us: 100,
+                ..Default::default()
+            },
             ours: HashMap::new(),
             last_frame_us: None,
             start: Instant::now(),
@@ -153,10 +163,26 @@ impl Monitor {
     pub fn raw(&mut self, outgoing: bool, cmd: u8, data: &[u8]) -> BusRecord {
         let mut r = self.base(if outgoing { Dir::Tx } else { Dir::Rx }, None);
         r.family = "luba".into();
-        r.target = if outgoing { "→ iface".into() } else { "← iface".into() };
+        r.target = if outgoing {
+            "→ iface".into()
+        } else {
+            "← iface".into()
+        };
         r.raw = format!("{cmd:02X}");
-        r.command = format!("LUBA 0x{cmd:02X} {}{}", crate::luba::cmd_name(cmd), if cmd & 1 == 1 && cmd != 0x31 { " (response)" } else { "" });
-        r.detail = if data.is_empty() { "no data".into() } else { hex(data) };
+        r.command = format!(
+            "LUBA 0x{cmd:02X} {}{}",
+            crate::luba::cmd_name(cmd),
+            if cmd & 1 == 1 && cmd != 0x31 {
+                " (response)"
+            } else {
+                ""
+            }
+        );
+        r.detail = if data.is_empty() {
+            "no data".into()
+        } else {
+            hex(data)
+        };
         r
     }
 
@@ -167,7 +193,14 @@ impl Monitor {
         r
     }
 
-    fn frame_record(&mut self, dir: Dir, bus_us: Option<u64>, bits: u8, value: u32, d: Decoded) -> BusRecord {
+    fn frame_record(
+        &mut self,
+        dir: Dir,
+        bus_us: Option<u64>,
+        bits: u8,
+        value: u32,
+        d: Decoded,
+    ) -> BusRecord {
         let mut r = self.base(dir, bus_us);
         r.bits = bits;
         r.raw = hex_frame(bits, value);
@@ -187,7 +220,9 @@ impl Monitor {
     pub fn on_event(&mut self, ev: &RawEvent) -> Vec<BusRecord> {
         let now = Instant::now();
         let bus_us = ev.tick.map(|t| self.clock.update(t, now));
-        let t_ms = bus_us.map(|u| u as f64 / 1000.0).unwrap_or_else(|| self.start.elapsed().as_secs_f64() * 1000.0);
+        let t_ms = bus_us
+            .map(|u| u as f64 / 1000.0)
+            .unwrap_or_else(|| self.start.elapsed().as_secs_f64() * 1000.0);
         let mut out: Vec<BusRecord> = Vec::new();
         let sys = |m: &mut Self, cmd: &str, detail: String, error: bool, family: &str| {
             let mut r = m.base(Dir::Sys, bus_us);
@@ -257,17 +292,69 @@ impl Monitor {
                 out.push(r);
             }
             Received { bits, value } => {
-                let d = if *bits == 8 { self.ann.backward(*value as u8, t_ms) } else { self.ann.forward(*bits, *value, t_ms) };
+                let d = if *bits == 8 {
+                    self.ann.backward(*value as u8, t_ms)
+                } else {
+                    self.ann.forward(*bits, *value, t_ms)
+                };
                 out.push(self.frame_record(Dir::Rx, bus_us, *bits, *value, d));
             }
-            StartStopOnly => out.push(sys(self, "INVALID FRAME", "start/stop bits only".into(), true, "error")),
-            FramingError => out.push(sys(self, "FRAMING ERROR", "malformed Manchester timing".into(), true, "error")),
-            BusError => out.push(sys(self, "BUS ERROR", "bus low ≈ 42.5 ms".into(), true, "status")),
-            SystemError => out.push(sys(self, "SYSTEM FAILURE", "bus low ≥ 500 ms (no bus power?)".into(), true, "status")),
-            BusRestored => out.push(sys(self, "BUS RESTORED", "bus high again".into(), false, "status")),
-            BusSupplyWarning => out.push(sys(self, "BUS SUPPLY WARNING", "bus low ≈ 22.5 ms".into(), true, "status")),
-            SendBufferFull => out.push(sys(self, "SEND BUFFER FULL", String::new(), false, "buffer")),
-            SendBufferEmpty => out.push(sys(self, "SEND BUFFER EMPTY", String::new(), false, "buffer")),
+            StartStopOnly => out.push(sys(
+                self,
+                "INVALID FRAME",
+                "start/stop bits only".into(),
+                true,
+                "error",
+            )),
+            FramingError => out.push(sys(
+                self,
+                "FRAMING ERROR",
+                "malformed Manchester timing".into(),
+                true,
+                "error",
+            )),
+            BusError => out.push(sys(
+                self,
+                "BUS ERROR",
+                "bus low ≈ 42.5 ms".into(),
+                true,
+                "status",
+            )),
+            SystemError => out.push(sys(
+                self,
+                "SYSTEM FAILURE",
+                "bus low ≥ 500 ms (no bus power?)".into(),
+                true,
+                "status",
+            )),
+            BusRestored => out.push(sys(
+                self,
+                "BUS RESTORED",
+                "bus high again".into(),
+                false,
+                "status",
+            )),
+            BusSupplyWarning => out.push(sys(
+                self,
+                "BUS SUPPLY WARNING",
+                "bus low ≈ 22.5 ms".into(),
+                true,
+                "status",
+            )),
+            SendBufferFull => out.push(sys(
+                self,
+                "SEND BUFFER FULL",
+                String::new(),
+                false,
+                "buffer",
+            )),
+            SendBufferEmpty => out.push(sys(
+                self,
+                "SEND BUFFER EMPTY",
+                String::new(),
+                false,
+                "buffer",
+            )),
             AutoAnswerSent { value } => {
                 let mut r = self.frame_record(
                     Dir::Tx,
@@ -287,11 +374,41 @@ impl Monitor {
                 r.family = "backward".into();
                 out.push(r);
             }
-            MacroStopped { macro_cmd } => out.push(sys(self, &format!("MACRO {} STOPPED", macro_name(*macro_cmd)), String::new(), true, "macro")),
-            MacroIntermediate { macro_cmd, data } => out.push(sys(self, &format!("MACRO {}", macro_name(*macro_cmd)), macro_detail(*macro_cmd, data), false, "macro")),
-            MacroError { macro_cmd, data } => out.push(sys(self, &format!("MACRO {} FAILED", macro_name(*macro_cmd)), hex(data), true, "macro")),
-            MacroSuccess { macro_cmd, data } => out.push(sys(self, &format!("MACRO {} DONE", macro_name(*macro_cmd)), hex(data), false, "macro")),
-            Unknown { status, data } => out.push(sys(self, "UNKNOWN EVENT", format!("status 0x{status:02X} {}", hex(data)), false, "status")),
+            MacroStopped { macro_cmd } => out.push(sys(
+                self,
+                &format!("MACRO {} STOPPED", macro_name(*macro_cmd)),
+                String::new(),
+                true,
+                "macro",
+            )),
+            MacroIntermediate { macro_cmd, data } => out.push(sys(
+                self,
+                &format!("MACRO {}", macro_name(*macro_cmd)),
+                macro_detail(*macro_cmd, data),
+                false,
+                "macro",
+            )),
+            MacroError { macro_cmd, data } => out.push(sys(
+                self,
+                &format!("MACRO {} FAILED", macro_name(*macro_cmd)),
+                hex(data),
+                true,
+                "macro",
+            )),
+            MacroSuccess { macro_cmd, data } => out.push(sys(
+                self,
+                &format!("MACRO {} DONE", macro_name(*macro_cmd)),
+                hex(data),
+                false,
+                "macro",
+            )),
+            Unknown { status, data } => out.push(sys(
+                self,
+                "UNKNOWN EVENT",
+                format!("status 0x{status:02X} {}", hex(data)),
+                false,
+                "status",
+            )),
         }
         let iface = hex(&ev.payload);
         for r in &mut out {
@@ -302,7 +419,10 @@ impl Monitor {
 }
 
 fn hex(d: &[u8]) -> String {
-    d.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+    d.iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn macro_name(c: u8) -> &'static str {
@@ -334,9 +454,19 @@ fn macro_detail(c: u8, d: &[u8]) -> String {
         _ => "",
     };
     match (c, d) {
-        (0x84, [p, a, ..]) => format!("found {} {}{}", proto(*p), if *p >> 6 == 2 { "D" } else { "A" }, a & 0x3F),
+        (0x84, [p, a, ..]) => format!(
+            "found {} {}{}",
+            proto(*p),
+            if *p >> 6 == 2 { "D" } else { "A" },
+            a & 0x3F
+        ),
         (0x86, [p, a, ..]) => format!("duplicate {} address {}", proto(*p), a & 0x3F),
-        (0x0A | 0x0B, [p, a, ..]) => format!("assigned {} {}{}", proto(*p), if c == 0x0B { "D" } else { "A" }, a & 0x3F),
+        (0x0A | 0x0B, [p, a, ..]) => format!(
+            "assigned {} {}{}",
+            proto(*p),
+            if c == 0x0B { "D" } else { "A" },
+            a & 0x3F
+        ),
         _ => hex(d),
     }
 }
@@ -347,14 +477,27 @@ mod tests {
     use crate::event::RawEvent;
 
     fn ev(tick: u16, kind: EventKind) -> RawEvent {
-        RawEvent { tick: Some(tick), line: Some(0), kind, frame: vec![], payload: vec![] }
+        RawEvent {
+            tick: Some(tick),
+            line: Some(0),
+            kind,
+            frame: vec![],
+            payload: vec![],
+        }
     }
 
     #[test]
     fn pairs_answer_with_query_and_computes_delta() {
         let mut m = Monitor::new();
         m.set_tick_us(100);
-        let a = m.on_event(&ev(1000, EventKind::Sent { id: 7, bits: 16, value: 0x0599 }));
+        let a = m.on_event(&ev(
+            1000,
+            EventKind::Sent {
+                id: 7,
+                bits: 16,
+                value: 0x0599,
+            },
+        ));
         assert_eq!(a[0].command, "QUERY DEVICE TYPE");
         assert_eq!(a[0].raw, "05 99");
         let b = m.on_event(&ev(1120, EventKind::Answer { id: 7, value: 6 }));
@@ -371,7 +514,10 @@ mod tests {
 
     #[test]
     fn tick_wraps() {
-        let mut c = TickClock { tick_us: 100, ..Default::default() };
+        let mut c = TickClock {
+            tick_us: 100,
+            ..Default::default()
+        };
         let t0 = Instant::now();
         c.update(65000, t0);
         let v = c.update(100, t0 + std::time::Duration::from_millis(64));
