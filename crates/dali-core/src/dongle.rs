@@ -572,6 +572,8 @@ struct Inner {
     seq: AtomicU64,
     kick: (Sender<()>, Receiver<()>),
     sim_override: Mutex<Option<crate::sim::Sim>>,
+    /// Extra listeners for monitor records (e.g. the compliance runner).
+    record_subs: Mutex<Vec<Sender<BusRecord>>>,
 }
 
 impl Dongle {
@@ -593,6 +595,7 @@ impl Dongle {
             seq: AtomicU64::new(0),
             kick: bounded(1),
             sim_override: Mutex::new(None),
+            record_subs: Mutex::new(vec![]),
         });
         let i2 = inner.clone();
         thread::Builder::new()
@@ -720,6 +723,13 @@ impl Dongle {
         self.inner.monitor.lock().reset();
     }
 
+    /// A copy of every monitor record from now on, until the receiver is dropped.
+    pub fn subscribe_records(&self) -> Receiver<BusRecord> {
+        let (tx, rx) = unbounded();
+        self.inner.record_subs.lock().push(tx);
+        rx
+    }
+
     /// Inject a note into the monitor stream (e.g. "addressing started").
     pub fn note(&self, text: &str) {
         let rec = self.inner.monitor.lock().note(text);
@@ -729,6 +739,10 @@ impl Dongle {
 
 fn emit_record(inner: &Inner, mut rec: BusRecord) {
     rec.seq = inner.seq.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut subs = inner.record_subs.lock();
+        subs.retain(|s| s.send(rec.clone()).is_ok());
+    }
     let _ = inner.events.send(DongleEvent::Record(rec));
 }
 

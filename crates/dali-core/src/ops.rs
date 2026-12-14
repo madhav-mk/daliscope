@@ -15,6 +15,11 @@ pub trait DaliBus {
     fn send(&self, bits: u8, value: u32, twice: bool) -> Result<()>;
     fn query(&self, bits: u8, value: u32) -> Result<FrameResult>;
     fn note(&self, _text: &str) {}
+    /// Monitor records from now on (frames from other masters, notes), if
+    /// this bus can provide them.
+    fn records(&self) -> Option<crossbeam_channel::Receiver<crate::monitor::BusRecord>> {
+        None
+    }
 }
 
 impl DaliBus for Dongle {
@@ -35,6 +40,9 @@ impl DaliBus for Dongle {
     }
     fn note(&self, text: &str) {
         Dongle::note(self, text)
+    }
+    fn records(&self) -> Option<crossbeam_channel::Receiver<crate::monitor::BusRecord>> {
+        Some(self.subscribe_records())
     }
 }
 
