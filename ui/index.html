@@ -156,6 +156,10 @@
           </label>
           <button id="cmp-scope-test" class="btn small">Test scope</button>
           <label class="cmp-field">Random samples <input type="number" id="cmp-samples" value="400" min="50" max="1000" step="50" /></label>
+          <label class="cmp-field" title="SSH target of the QCS (key login, no password). Triggers occupancy through test_link for the event tests. Stop emsensord first. Empty = event tests skipped.">QCS
+            <input type="text" id="cmp-qcs" placeholder="root@192.168.107.121  (optional)" spellcheck="false" />
+          </label>
+          <label class="check" title="Last test: asks you to unplug and replug the device, then checks the power notification and that settings were kept"><input type="checkbox" id="cmp-power" /> Power-cycle test</label>
         </div>
         <div class="cmp-actions">
           <button id="cmp-run" class="btn primary">Run compliance tests</button>
@@ -268,6 +272,18 @@
       <div class="dlg-actions">
         <button value="cancel" class="btn">Cancel</button>
         <button value="ok" id="pr-ok" class="btn primary">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Manual step during the compliance run -->
+  <dialog id="dlg-cmp-step" class="dialog small">
+    <form method="dialog">
+      <h3>Manual step</h3>
+      <p id="cs-text"></p>
+      <div class="dlg-actions">
+        <button value="cancel" class="btn">Skip</button>
+        <button value="ok" class="btn primary">Continue</button>
       </div>
     </form>
   </dialog>

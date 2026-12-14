@@ -21,6 +21,8 @@ struct App {
     /// Serialises multi-frame operations so e.g. addressing isn't interleaved.
     bus: Mutex<()>,
     job_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Waiting compliance prompt (manual step); answered by `compliance_prompt_reply`.
+    prompt_reply: Mutex<Option<crossbeam_channel::Sender<bool>>>,
     prefs_path: PathBuf,
 }
 
@@ -320,11 +322,43 @@ async fn run_compliance(
 ) -> CmdResult<dali_core::compliance::Report> {
     let h = handle.clone();
     run_job(&handle, "compliance", move |ctx| {
-        dali_core::compliance::run(ctx, &options, &|r| {
-            let _ = h.emit("compliance://result", r);
-        })
+        let prompt = |msg: &str| -> bool {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            *h.state::<App>().prompt_reply.lock() = Some(tx);
+            let _ = h.emit("compliance://prompt", serde_json::json!({ "message": msg }));
+            let answer = loop {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(v) => break v,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        if ctx.cancel.load(Ordering::SeqCst) {
+                            break false;
+                        }
+                    }
+                    Err(_) => break false,
+                }
+            };
+            *h.state::<App>().prompt_reply.lock() = None;
+            let _ = h.emit("compliance://prompt_done", ());
+            answer
+        };
+        dali_core::compliance::run_with_prompt(
+            ctx,
+            &options,
+            &|r| {
+                let _ = h.emit("compliance://result", r);
+            },
+            &prompt,
+        )
     })
     .await
+}
+
+/// Answer the waiting compliance prompt: true = continue, false = skip.
+#[tauri::command]
+fn compliance_prompt_reply(app: State<'_, App>, ok: bool) {
+    if let Some(tx) = app.prompt_reply.lock().take() {
+        let _ = tx.send(ok);
+    }
 }
 
 /// Connect to a scope and return its *IDN? reply (also used for the "Test scope" button).
@@ -546,6 +580,7 @@ fn main() {
                 records: Mutex::new(VecDeque::new()),
                 bus: Mutex::new(()),
                 job_cancel: Mutex::new(None),
+                prompt_reply: Mutex::new(None),
                 prefs_path,
             });
             let h = app.handle().clone();
@@ -569,6 +604,7 @@ fn main() {
             send_raw,
             decode_frame,
             cancel_job,
+            compliance_prompt_reply,
             scan,
             address,
             read_gear,

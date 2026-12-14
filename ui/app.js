@@ -1367,6 +1367,9 @@ function cmpOptions() {
     include_slow: $('#cmp-slow').checked,
     random_samples: Math.max(50, Math.min(1000, parseInt($('#cmp-samples').value, 10) || 400)),
     scope: $('#cmp-scope').value.trim(),
+    qcs: $('#cmp-qcs').value.trim(),
+    test_link: './qcs-bench/test_link',
+    power_cycle: $('#cmp-power').checked,
   };
 }
 
@@ -1414,6 +1417,23 @@ $('#cmp-scope-test').addEventListener('click', async () => {
   $('#cmp-scope-test').disabled = false;
 });
 $('#cmp-cancel').addEventListener('click', () => invoke('cancel_job'));
+$('#cmp-qcs').value = prefs.qcs || '';
+$('#cmp-qcs').addEventListener('change', () => { prefs.qcs = $('#cmp-qcs').value.trim(); savePrefs(); });
+
+// Manual steps (power-cycle test): the run waits until this is answered.
+const cmpStep = $('#dlg-cmp-step');
+cmpStep.addEventListener('close', () => {
+  invoke('compliance_prompt_reply', { ok: cmpStep.returnValue === 'ok' });
+});
+listen('compliance://prompt', (e) => {
+  $('#cs-text').textContent = e.payload.message;
+  cmpStep.returnValue = '';
+  cmpStep.showModal();
+});
+listen('compliance://prompt_done', () => {
+  // Run cancelled while the step was showing.
+  if (cmpStep.open) cmpStep.close('cancel');
+});
 
 listen('compliance://result', (e) => {
   CMP.results.set(e.payload.id, e.payload);
