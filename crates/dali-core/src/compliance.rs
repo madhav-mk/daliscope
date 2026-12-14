@@ -780,7 +780,14 @@ fn qcs_shell(target: &str, cmd: &str) -> std::result::Result<String, String> {
 /// return how many triggers the MSPM0 acknowledged.
 fn qcs_triggers(o: &Options, keys: &[char]) -> std::result::Result<usize, String> {
     let input: String = keys.iter().map(|k| format!("{k}\\n")).collect();
-    let cmd = format!("printf '{input}' | {}", o.test_link);
+    // test_link quits at end of input without waiting for the ACKs, so keep
+    // its input open long enough for them (each arrives within about a
+    // second), then quit with 'q'.
+    let hold = 2 + keys.len();
+    let cmd = format!(
+        "(printf '{input}'; sleep {hold}; printf 'q\\n') | {}",
+        o.test_link
+    );
     let out = qcs_shell(&o.qcs, &cmd)?;
     let acks = out
         .lines()
@@ -3315,8 +3322,8 @@ mod qcs_tests {
 for a; do last="$a"; done
 case "$last" in
 *systemctl*) echo inactive ;;
-*9*) echo '   ACK  OCCUPANCY (seq 1) after 3 ms, 1 attempt(s)'; echo '   FAIL VACANCY' ;;
-*) n=$(printf '%s' "$last" | grep -o '\\n' | wc -l)
+*"'9\\n'"*) echo '   ACK  OCCUPANCY (seq 1) after 3 ms, 1 attempt(s)'; echo '   FAIL VACANCY' ;;
+*) n=$(printf '%s' "$last" | grep -o '[0-9wx]\\n' | wc -l)
    i=0; while [ $i -lt $n ]; do echo '   ACK  T (seq 1) after 3 ms, 1 attempt(s)'; i=$((i+1)); done ;;
 esac
 "#,
