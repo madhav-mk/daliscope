@@ -1198,6 +1198,8 @@ impl Sim {
                     continue;
                 }
                 let strict = self.devices[di].strict;
+                let has_short = self.devices[di].short.is_some();
+                let has_group = self.devices[di].groups != 0;
                 let inst = &mut self.devices[di].instances[ii];
                 let yes = |b: bool| if b { Some(0xFF) } else { None };
                 let r = match o {
@@ -1244,7 +1246,16 @@ impl Sim {
                         None
                     }
                     0x67 => {
-                        inst.scheme = dtr[0].min(4);
+                        let scheme = dtr[0].min(4);
+                        // 103 9.7.3: revert to instance addressing when the
+                        // scheme cannot be used.
+                        let viable = match scheme {
+                            1 | 2 => has_short,
+                            3 => has_group,
+                            4 => inst.pgroup != 0xFF,
+                            _ => true,
+                        };
+                        inst.scheme = if strict && !viable { 0 } else { scheme };
                         None
                     }
                     0x68 => {

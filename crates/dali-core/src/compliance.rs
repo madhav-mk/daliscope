@@ -1405,17 +1405,18 @@ fn suite(r: &mut Runner) {
         ),
         |e| {
             // resetState only looks at NVM variables with a reset value; DTRs are
-            // RAM and do not count. Change the instance event scheme (reset 0).
+            // RAM and do not count. Change the instance event priority (reset
+            // 4); the event scheme is unsuitable because 103 9.7.3 can revert it.
             e.reset()?;
-            e.dtr(0, 1)?;
-            e.cfg(0, 0x67)?;
+            e.dtr(0, 3)?;
+            e.cfg(0, 0x61)?;
             let a = e.reset_state()?;
             e.reset()?;
             let b = e.reset_state()?;
             verdict(
                 !a && b,
-                "eventScheme=1 → FALSE; RESET → TRUE",
-                format!("after eventScheme=1: {a}; after RESET: {b} (expected false, true)"),
+                "eventPriority=3 → FALSE; RESET → TRUE",
+                format!("after eventPriority=3: {a}; after RESET: {b} (expected false, true)"),
             )
         },
     );
@@ -1758,21 +1759,58 @@ fn suite(r: &mut Runner) {
         m(
             "CF-05",
             G_CFG,
-            "SET EVENT SCHEME 0–4 round trip",
-            "103 0x67 / 0x8B",
+            "SET EVENT SCHEME 0–4, with the 103 9.7.3 fallback to scheme 0",
+            "103 0x67 / 0x8B; 103 9.7.3",
         ),
         |e| {
+            // 103 9.7.3: a scheme that cannot be used reverts to 0 at once
+            // (1/2 without a short address, 3 without a device group, 4
+            // without instance group 0). Check both sides of each rule.
+            let addressed = e.o.address != 0xFD;
             let mut bad = vec![];
-            for s in 0..=4u8 {
+            let mut check = |e: &mut Env, s: u8, want: u8, note: &str| -> Result<()> {
                 e.dtr(0, s)?;
                 e.cfg(0, 0x67)?;
                 let v = e.qi(0x8B)?;
-                if v != Some(s) {
-                    bad.push(format!("set {s} → {}", hx(v)));
+                if v != Some(want) {
+                    bad.push(format!("set {s} {note} → {} (expected {want})", hx(v)));
                 }
-            }
+                Ok(())
+            };
             e.reset()?;
-            verdict(bad.is_empty(), "0–4 accepted", bad.join(", "))
+            check(e, 0, 0, "")?;
+            let w12 = if addressed { 1 } else { 0 };
+            let note12 = if addressed {
+                "(addressed)"
+            } else {
+                "(no short address)"
+            };
+            check(e, 1, w12, note12)?;
+            check(e, 2, if addressed { 2 } else { 0 }, note12)?;
+            check(e, 3, 0, "(no device group)")?;
+            check(e, 4, 0, "(no instance group)")?;
+            // Device group 0 -> scheme 3 usable
+            e.dtr(1, 0x01)?;
+            e.dtr(2, 0)?;
+            e.cfg(DEVICE, 0x19)?;
+            check(e, 3, 3, "(in group 0)")?;
+            // Instance group 0 = 5 -> scheme 4 usable
+            e.dtr(0, 5)?;
+            e.cfg(0, 0x64)?;
+            check(e, 4, 4, "(instance group 5)")?;
+            e.reset()?;
+            verdict(
+                bad.is_empty(),
+                format!(
+                    "0 and 3/4 accepted when usable, 3/4 revert to 0 otherwise; 1/2 {}",
+                    if addressed {
+                        "accepted"
+                    } else {
+                        "revert to 0 (unaddressed)"
+                    }
+                ),
+                bad.join(", "),
+            )
         },
     );
     r.t(
