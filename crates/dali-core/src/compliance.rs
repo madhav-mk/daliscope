@@ -21,7 +21,7 @@ use crate::ops::{dev, Ctx, DaliBus, Progress};
 use crate::scope::{self, Analysis, Instrument};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,6 +79,15 @@ pub struct Options {
     /// Oscilloscope address (Siglent SDS1000X-E SCPI, `host[:port]`; `mock` for a
     /// simulated scope). Empty = no scope measurements.
     pub scope: String,
+    /// SSH target of the QCS companion (`user@host`), used to trigger occupancy
+    /// through `test_link` for the event tests. Empty = event tests skipped.
+    /// Needs key-based SSH (no password prompt) and emsensord stopped.
+    pub qcs: String,
+    /// Path of the QCS bench harness on the QCS.
+    pub test_link: String,
+    /// Run the power-cycle test at the end (prompts to unplug and replug the
+    /// device).
+    pub power_cycle: bool,
 }
 
 impl Default for Options {
@@ -90,6 +99,9 @@ impl Default for Options {
             include_slow: false,
             random_samples: 400,
             scope: String::new(),
+            qcs: String::new(),
+            test_link: "./qcs-bench/test_link".into(),
+            power_cycle: false,
         }
     }
 }
@@ -131,6 +143,9 @@ fn warn(s: impl Into<String>) -> Result<Out> {
 }
 fn info(s: impl Into<String>) -> Result<Out> {
     Ok((Status::Info, s.into()))
+}
+fn skip(s: impl Into<String>) -> Result<Out> {
+    Ok((Status::Skip, s.into()))
 }
 fn verdict(ok: bool, good: impl Into<String>, bad: impl Into<String>) -> Result<Out> {
     if ok {
@@ -186,6 +201,30 @@ struct Env<'a> {
     scope: Option<Box<dyn Instrument>>,
     scope_err: Option<String>,
     captures: Vec<Capture>,
+    /// Asks the operator to do something; false = skip / cancel.
+    prompt: &'a dyn Fn(&str) -> bool,
+    /// Result of the QCS link check (EV-01).
+    qcs_ok: Option<bool>,
+    /// Result of the power cycle (PC-01), used by PC-02..PC-04.
+    pc: Option<PowerCycle>,
+}
+
+/// A frame another bus master (the device under test) put on the bus.
+#[derive(Clone, Copy, Debug)]
+struct BusFrame {
+    /// ms, from the interface's bus clock when it has one, else host time.
+    t_ms: f64,
+    value: u32,
+}
+
+struct PowerCycle {
+    /// Power notification frames after the device came back.
+    notifications: Vec<BusFrame>,
+    /// ms from the first answer after power-up to each notification.
+    notif_after_answer_ms: Vec<f64>,
+    /// ms from "bus voltage present" to the first answer, when the interface
+    /// reported the voltage returning.
+    startup_ms: Option<f64>,
 }
 
 struct Capture {
@@ -195,6 +234,676 @@ struct Capture {
 }
 
 const DEVICE: u8 = dev::DEVICE;
+
+fn ev_suite(r: &mut Runner) {
+    // Every test starts from RESET (filter 0x03, scheme 0, priority 4,
+    // tDeadtime 2, tReport 20) with the sensor vacant.
+    r.t(m("EV-01", G_EV, "QCS link: SSH, test_link, emsensord stopped", "bench setup"), |e| {
+        if e.o.qcs.trim().is_empty() {
+            return skip("Set the QCS SSH target to run the event tests.");
+        }
+        if e.bus().records().is_none() {
+            e.qcs_ok = Some(false);
+            return skip("Needs the interface's bus monitor (not available on this bus).");
+        }
+        let svc = match qcs_shell(&e.o.qcs, "systemctl is-active emsensord") {
+            Ok(t) => t.trim().to_string(),
+            Err(err) => {
+                e.qcs_ok = Some(false);
+                return fail(format!("{err}. Set up key-based SSH (ssh-copy-id {}).", e.o.qcs));
+            }
+        };
+        if svc == "active" {
+            e.qcs_ok = Some(false);
+            return fail("emsensord is running and holds the serial port. Stop it first (systemctl stop emsensord).");
+        }
+        match qcs_triggers(e.o, &['4', '2']) {
+            Ok(2) => {
+                e.qcs_ok = Some(true);
+                pass(format!("{} reachable, emsensord {svc}, test_link acknowledged 2 triggers", e.o.qcs))
+            }
+            Ok(n) => {
+                e.qcs_ok = Some(false);
+                fail(format!("test_link: {n} of 2 triggers acknowledged"))
+            }
+            Err(err) => {
+                e.qcs_ok = Some(false);
+                fail(format!("test_link: {err}"))
+            }
+        }
+    });
+    r.t(
+        m(
+            "EV-02",
+            G_EV,
+            "Occupied and vacant events (default filter), instance addressing, presence sensor",
+            "303 Table 2, Table 3; 103 Table 3",
+        ),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            let a = match e.ev_trigger(&rx, &['1'], 1500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            let b = match e.ev_trigger(&rx, &['2'], 1500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            let ok = a.len() == 1
+                && a[0].value == ev_scheme0(0x02)
+                && b.len() == 1
+                && b[0].value == ev_scheme0(0x00);
+            verdict(
+                ok,
+                "occupied 0x868002, vacant 0x868000",
+                format!(
+                    "occupied: {} (expected 0x868002); vacant: {} (expected 0x868000)",
+                    frames_str(&a),
+                    frames_str(&b)
+                ),
+            )
+        },
+    );
+    r.t(
+        m(
+            "EV-03",
+            G_EV,
+            "Movement and no-movement events are off by default",
+            "303 Table 3 (filter default 0x03)",
+        ),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            if let Err(x) = e.ev_trigger(&rx, &['1'], 800) {
+                return fail(x);
+            }
+            let v = match e.ev_trigger(&rx, &['3', '4'], 1500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            verdict(
+                v.is_empty(),
+                "no event for movement / no movement",
+                format!("sent {}", frames_str(&v)),
+            )
+        },
+    );
+    r.t(
+        m(
+            "EV-04",
+            G_EV,
+            "Movement events when enabled in the filter",
+            "303 Table 2, Table 3",
+        ),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            e.dtr(0, 0x1B)?;
+            e.cfg(0, 0x68)?;
+            if let Err(x) = e.ev_trigger(&rx, &['1'], 800) {
+                return fail(x);
+            }
+            let a = match e.ev_trigger(&rx, &['3'], 1500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            let b = match e.ev_trigger(&rx, &['4'], 1500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            e.reset()?;
+            let ok = a.len() == 1
+                && a[0].value == ev_scheme0(0x03)
+                && b.len() == 1
+                && b[0].value == ev_scheme0(0x02);
+            verdict(
+                ok,
+                "movement 0x868003, no movement 0x868002",
+                format!(
+                    "movement: {} (expected 0x868003); no movement: {} (expected 0x868002)",
+                    frames_str(&a),
+                    frames_str(&b)
+                ),
+            )
+        },
+    );
+    r.t(m("EV-05", G_EV, "CATCH MOVEMENT reports one movement event, then clears catching", "303 9.4.6; 0x20 / 0x2F"), |e| {
+        let rx = match e.ev_setup()? { Ok(rx) => rx, Err(o) => return Ok(o) };
+        if let Err(x) = e.ev_trigger(&rx, &['1'], 800) { return fail(x); }
+        e.bus().send(24, dev::cmd(e.addr(), 0, 0x20), false)?;
+        let set = e.yes(0, 0x2F)?;
+        let a = match e.ev_trigger(&rx, &['3'], 1500) { Ok(v) => v, Err(x) => return fail(x) };
+        let cleared = !e.yes(0, 0x2F)?;
+        let b = match e.ev_trigger(&rx, &['4', '3'], 1500) { Ok(v) => v, Err(x) => return fail(x) };
+        let ok = set && a.len() == 1 && a[0].value == ev_scheme0(0x03) && cleared && b.is_empty();
+        verdict(ok, "catching YES, one movement event, catching cleared, next movement silent",
+            format!("catching after CATCH: {set}; movement: {}; catching cleared: {cleared}; next movement: {}", frames_str(&a), frames_str(&b)))
+    });
+    r.t(
+        m(
+            "EV-06",
+            G_EV,
+            "No events while the instance is disabled",
+            "103 9.10.3",
+        ),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            e.cfg(0, 0x63)?;
+            let v = e.ev_trigger(&rx, &['1', '2'], 1500);
+            e.cfg(0, 0x62)?;
+            let v = match v {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            verdict(
+                v.is_empty(),
+                "silent while disabled",
+                format!("sent {} while disabled", frames_str(&v)),
+            )
+        },
+    );
+    r.t(m("EV-07", G_EV, "No events in quiescent mode", "103 9.10.4"), |e| {
+        let rx = match e.ev_setup()? { Ok(rx) => rx, Err(o) => return Ok(o) };
+        e.cfg(DEVICE, 0x1D)?;
+        let v = e.ev_trigger(&rx, &['1', '2'], 1500);
+        e.cfg(DEVICE, 0x1E)?;
+        let after = match e.ev_trigger(&rx, &['1'], 1500) { Ok(v) => v, Err(x) => return fail(x) };
+        let v = match v { Ok(v) => v, Err(x) => return fail(x) };
+        let ok = v.is_empty() && after.len() == 1;
+        verdict(ok, "silent in quiescent mode; events again after STOP QUIESCENT MODE (not queued)",
+            format!("in quiescent: {}; after STOP: {} (expected one occupied event, nothing queued)", frames_str(&v), frames_str(&after)))
+    });
+    r.t(
+        m(
+            "EV-08",
+            G_EV,
+            "Deadtime: second event waits for tDeadtime and replaces nothing sent",
+            "303 9.5.3, 9.4.5",
+        ),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            e.dtr(0, 20)?;
+            e.cfg(0, 0x23)?;
+            // Occupied, then within the 1 s deadtime vacant, occupied, vacant: the
+            // first goes out at once; the last pending one (vacant) after 1 s.
+            let v = match e.ev_trigger(&rx, &['1', '2', '1', '2'], 2500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            e.reset()?;
+            if v.len() != 2 || v[0].value != ev_scheme0(0x02) || v[1].value != ev_scheme0(0x00) {
+                return fail(format!(
+                    "events {} (expected occupied then, after the deadtime, only vacant)",
+                    frames_str(&v)
+                ));
+            }
+            let gap = v[1].t_ms - v[0].t_ms;
+            verdict(
+                (950.0..=1300.0).contains(&gap),
+                format!("occupied, then vacant {gap:.0} ms later (tDeadtime 1 s)"),
+                format!("gap {gap:.0} ms (expected about 1000 ms)"),
+            )
+        },
+    );
+    r.t(
+        m(
+            "EV-09",
+            G_EV,
+            "Repeat events: 'still vacant' every tReport when enabled",
+            "303 9.4.4, 9.5.2",
+        )
+        .slow(),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            e.dtr(0, 0x07)?;
+            e.cfg(0, 0x68)?;
+            e.dtr(0, 2)?;
+            e.cfg(0, 0x22)?;
+            // An event restarts the report timer with the new tReport.
+            let v = match e.ev_trigger(&rx, &['1', '2'], 7000) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            e.reset()?;
+            let reps: Vec<BusFrame> = v
+                .iter()
+                .copied()
+                .filter(|f| f.value == ev_scheme0(0x04))
+                .collect();
+            if reps.len() < 2 {
+                return fail(format!(
+                    "events {} (expected 'still vacant' 0x868004 every 2 s)",
+                    frames_str(&v)
+                ));
+            }
+            let gaps: Vec<f64> = reps.windows(2).map(|w| w[1].t_ms - w[0].t_ms).collect();
+            let ok = gaps.iter().all(|g| (1800.0..=2200.0).contains(g));
+            verdict(
+                ok,
+                format!(
+                    "{} repeats, {} ms apart",
+                    reps.len(),
+                    gaps.iter()
+                        .map(|g| format!("{g:.0}"))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                ),
+                format!(
+                    "repeat gaps {:?} ms (expected 2000 ±10 %)",
+                    gaps.iter().map(|g| g.round()).collect::<Vec<_>>()
+                ),
+            )
+        },
+    );
+    r.t(
+        m(
+            "EV-10",
+            G_EV,
+            "Device-group addressing uses the lowest group (eventScheme 3)",
+            "103 9.7.3, Table 3",
+        ),
+        |e| {
+            let rx = match e.ev_setup()? {
+                Ok(rx) => rx,
+                Err(o) => return Ok(o),
+            };
+            // Groups 7 and 9: lowest is 7.
+            e.dtr(1, 0x80)?;
+            e.dtr(2, 0x02)?;
+            e.cfg(DEVICE, 0x19)?;
+            e.dtr(0, 3)?;
+            e.cfg(0, 0x67)?;
+            let v = match e.ev_trigger(&rx, &['1'], 1500) {
+                Ok(v) => v,
+                Err(x) => return fail(x),
+            };
+            e.reset()?;
+            // 1 0 GGGGG 0 | 0 TTTTT ee | info: group 7, type 3, occupied
+            let want = 0x8E_0C02;
+            verdict(
+                v.len() == 1 && v[0].value == want,
+                "0x8E0C02 (group 7, type 3, occupied)",
+                format!("sent {} (expected 0x8E0C02)", frames_str(&v)),
+            )
+        },
+    );
+}
+
+fn power_cycle_suite(r: &mut Runner) {
+    r.t(m("PC-01", G_PC, "Power cycle: device restarts and sends one POWER NOTIFICATION", "103 9.13.2, 9.7.2 Table 7"), |e| {
+        if !e.o.power_cycle {
+            return skip("Tick 'Power-cycle test' to run (prompts you to unplug and replug the device).");
+        }
+        let Some(rx) = e.bus().records() else {
+            return skip("Needs the interface's bus monitor (not available on this bus).");
+        };
+        // Settings that must survive (checked in PC-02); group 5, priority 3,
+        // instance group 9, filter 0x07, tReport 7; notification enabled.
+        e.reset()?;
+        e.dtr(0, 3)?;
+        e.cfg(0, 0x61)?;
+        e.dtr(1, 0x20)?;
+        e.dtr(2, 0)?;
+        e.cfg(DEVICE, 0x19)?;
+        e.dtr(0, 9)?;
+        e.cfg(0, 0x64)?;
+        e.dtr(0, 0x07)?;
+        e.cfg(0, 0x68)?;
+        e.dtr(0, 7)?;
+        e.cfg(0, 0x22)?;
+        e.cfg(DEVICE, 0x1F)?;
+        (e.ctx.progress)(Progress {
+            phase: "compliance".into(),
+            message: "Waiting 30 s so the settings are saved (103 9.18)".into(),
+            fraction: 0.99,
+        });
+        for _ in 0..60 {
+            e.stop_check()?;
+            e.wait(500)?;
+        }
+        if !(e.prompt)("Unplug the device's power now. Click Continue once it is off.") {
+            e.reset()?;
+            return skip("Skipped at the prompt.");
+        }
+        if e.qdev(0x30)?.is_some() {
+            if !(e.prompt)("The device still answers. Make sure it is unplugged, then click Continue.") {
+                e.reset()?;
+                return skip("Skipped at the prompt.");
+            }
+            if e.qdev(0x30)?.is_some() {
+                e.reset()?;
+                return fail("Device still answered after it was meant to be unplugged.");
+            }
+        }
+        if !(e.prompt)("Click Continue, then plug the device back in within 30 s.") {
+            return skip("Skipped at the prompt (the device is still unplugged).");
+        }
+        drain(&rx);
+        // Poll until it answers, keeping every record for the analysis.
+        let mut recs: Vec<crate::monitor::BusRecord> = vec![];
+        let t_start = Instant::now();
+        let mut answered = false;
+        while t_start.elapsed() < Duration::from_secs(30) {
+            e.stop_check()?;
+            let ans = e.qdev(0x30).ok().flatten();
+            recs.extend(rx.try_iter());
+            if ans.is_some() {
+                answered = true;
+                break;
+            }
+            e.wait(50)?;
+        }
+        if !answered {
+            return fail("No answer within 30 s of the prompt.");
+        }
+        // Timestamp of the device's first answer after power-up: the backward
+        // frame of the query that just succeeded (all earlier polls got none).
+        e.wait(100)?;
+        recs.extend(rx.try_iter());
+        let t_ans = recs
+            .iter()
+            .rev()
+            .find(|r| r.dir == crate::monitor::Dir::Ans)
+            .map(|r| r.host_ms);
+        // Keep listening for the notification (sent 1.3-5.0 s after power-on).
+        let end = Instant::now() + Duration::from_millis(6000);
+        while Instant::now() < end {
+            if let Ok(r) = rx.recv_timeout(Duration::from_millis(100)) {
+                recs.push(r);
+            }
+        }
+        let volt = recs
+            .iter()
+            .filter(|r| {
+                matches!(r.dir, crate::monitor::Dir::Sys | crate::monitor::Dir::Note)
+                    && (r.detail.to_lowercase().contains("bus voltage present")
+                        || r.command.to_lowercase().contains("bus voltage present"))
+            })
+            .map(|r| r.host_ms)
+            .last();
+        let notifs: Vec<(f64, BusFrame)> = recs
+            .iter()
+            .filter_map(|r| bus_frame(r).map(|f| (r.host_ms, f)))
+            .filter(|(_, f)| f.value & 0xFF_E000 == 0xFE_E000)
+            .collect();
+        e.pc = Some(PowerCycle {
+            notifications: notifs.iter().map(|x| x.1).collect(),
+            notif_after_answer_ms: match t_ans {
+                Some(t) => notifs.iter().map(|x| x.0 - t).collect(),
+                None => vec![],
+            },
+            startup_ms: match (t_ans, volt) {
+                (Some(t), Some(v)) => Some(t - v),
+                _ => None,
+            },
+        });
+        // Expected device information: group 5 valid; short address if any.
+        let mut want = 0xFE_E000 | (1 << 12) | (5 << 7);
+        if e.o.address != 0xFD {
+            want |= (1 << 6) | (e.o.address as u32 & 0x3F);
+        }
+        let pc = e.pc.as_ref().unwrap();
+        let times = if pc.notif_after_answer_ms.is_empty() {
+            "time not available".to_string()
+        } else {
+            pc.notif_after_answer_ms.iter().map(|t| format!("{t:.0} ms")).collect::<Vec<_>>().join(", ")
+        };
+        let ok = pc.notifications.len() == 1 && pc.notifications[0].value == want;
+        verdict(ok, format!("one POWER NOTIFICATION 0x{want:06X}, {times} after the first answer"),
+            format!("notifications: {} (expected exactly one 0x{want:06X}); times after first answer: {times}", frames_str(&pc.notifications)))
+    });
+    r.t(m("PC-02", G_PC, "Settings survive the power cycle", "103 9.18; DiiA 12.4.11"), |e| {
+        if e.pc.is_none() {
+            return skip("Runs after PC-01.");
+        }
+        let prio = e.qi(0x84)?;
+        let groups = e.qdev(0x41)?;
+        let ig = e.qi(0x88)?;
+        let filt = e.qi(0x90)?;
+        let rep = e.qi(0x2E)?;
+        let pcn = e.yes(DEVICE, 0x45)?;
+        let mut bad = vec![];
+        if prio != Some(3) { bad.push(format!("eventPriority {} (set 3)", hx(prio))); }
+        if groups.map(|g| g & 0x20 != 0) != Some(true) { bad.push(format!("groups 0-7 {} (group 5 set)", hx(groups))); }
+        if ig != Some(9) { bad.push(format!("instance group {} (set 9)", hx(ig))); }
+        if filt != Some(0x07) { bad.push(format!("eventFilter {} (set 0x07)", hx(filt))); }
+        if rep != Some(7) { bad.push(format!("tReport {} (set 7)", hx(rep))); }
+        if !pcn { bad.push("power cycle notification not enabled (set)".into()); }
+        verdict(bad.is_empty(), "priority 3, group 5, instance group 9, filter 0x07, tReport 7, notification enabled", bad.join("; "))
+    });
+    r.t(m("PC-03", G_PC, "powerCycleSeen set after power-up, cleared by RESET POWER CYCLE SEEN", "103 Table 17 bit 5; 0x01"), |e| {
+        if e.pc.is_none() {
+            return skip("Runs after PC-01.");
+        }
+        let before = e.qdev(0x30)?;
+        e.cfg(DEVICE, 0x01)?;
+        let after = e.qdev(0x30)?;
+        // Clean up: back to defaults, notification off.
+        e.cfg(DEVICE, 0x20)?;
+        e.reset()?;
+        let ok = before.map(|s| s & 0x20 != 0) == Some(true) && after.map(|s| s & 0x20 == 0) == Some(true);
+        verdict(ok, format!("status {} → {}", hx(before), hx(after)), format!("status {} after power-up, {} after RESET POWER CYCLE SEEN (bit 5 expected set, then clear)", hx(before), hx(after)))
+    });
+    r.t(m("PC-04", G_PC, "Start-up: first answer after the bus voltage returns (≤ 1200 ms, bus powered)", "101 4.11.6 Table 6"), |e| {
+        let Some(pc) = e.pc.as_ref() else {
+            return skip("Runs after PC-01.");
+        };
+        match pc.startup_ms {
+            Some(ms) => verdict(ms <= 1200.0, format!("{ms:.0} ms"), format!("{ms:.0} ms (limit 1200 ms for a bus-powered device)")),
+            None => info("The interface did not report the bus voltage returning, so the start-up time could not be measured (the bus stayed powered)."),
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// QCS link (occupancy triggers through test_link) and bus frame capture
+// ---------------------------------------------------------------------------
+
+/// Run a shell command on the QCS over SSH (key auth only, never prompts).
+/// Gives up after 20 s so a stuck remote command can't hang the run.
+fn qcs_shell(target: &str, cmd: &str) -> std::result::Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            target,
+            cmd,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run ssh: {e}"))?;
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    let ro = thread::spawn(move || {
+        let mut v = vec![];
+        let _ = so.read_to_end(&mut v);
+        String::from_utf8_lossy(&v).into_owned()
+    });
+    let re = thread::spawn(move || {
+        let mut v = vec![];
+        let _ = se.read_to_end(&mut v);
+        String::from_utf8_lossy(&v).into_owned()
+    });
+    let t0 = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if t0.elapsed() > Duration::from_secs(20) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("ssh to {target}: no reply within 20 s"));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("ssh: {e}"));
+            }
+        }
+    };
+    let text = ro.join().unwrap_or_default() + &re.join().unwrap_or_default();
+    if status.code() == Some(255) {
+        return Err(format!(
+            "ssh to {target} failed: {}",
+            text.lines().last().unwrap_or("").trim()
+        ));
+    }
+    Ok(text)
+}
+
+/// Feed `keys` (one test_link command per line) to test_link on the QCS and
+/// return how many triggers the MSPM0 acknowledged.
+fn qcs_triggers(o: &Options, keys: &[char]) -> std::result::Result<usize, String> {
+    let input: String = keys.iter().map(|k| format!("{k}\\n")).collect();
+    let cmd = format!("printf '{input}' | {}", o.test_link);
+    let out = qcs_shell(&o.qcs, &cmd)?;
+    let acks = out
+        .lines()
+        .filter(|l| l.trim_start().starts_with("ACK"))
+        .count();
+    let fails = out
+        .lines()
+        .filter(|l| l.trim_start().starts_with("FAIL"))
+        .count();
+    if fails > 0 {
+        return Err(format!("{fails} trigger(s) not acknowledged by the MSPM0"));
+    }
+    if acks != keys.len() {
+        let last = out.lines().last().unwrap_or("").trim().to_string();
+        return Err(format!(
+            "test_link acknowledged {acks} of {} trigger(s) (last output: {last})",
+            keys.len()
+        ));
+    }
+    Ok(acks)
+}
+
+/// 24-bit frames the device under test sent (not ours, not answers) that
+/// arrive within `ms`.
+fn collect_frames(
+    rx: &crossbeam_channel::Receiver<crate::monitor::BusRecord>,
+    ms: u64,
+) -> Vec<BusFrame> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    let mut v = vec![];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(r) => {
+                if let Some(f) = bus_frame(&r) {
+                    v.push(f);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    v
+}
+
+fn bus_frame(r: &crate::monitor::BusRecord) -> Option<BusFrame> {
+    if r.dir != crate::monitor::Dir::Rx || r.bits != 24 || r.error {
+        return None;
+    }
+    let hex: String = r.raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let value = u32::from_str_radix(&hex, 16).ok()?;
+    let t_ms = r.bus_us.map(|us| us as f64 / 1000.0).unwrap_or(r.host_ms);
+    Some(BusFrame { t_ms, value })
+}
+
+fn drain(rx: &crossbeam_channel::Receiver<crate::monitor::BusRecord>) {
+    while rx.try_recv().is_ok() {}
+}
+
+/// INPUT NOTIFICATION of instance 0 (type 3) with instance addressing
+/// (eventScheme 0, 103 Table 3): 1 0 TTTTT 0 | 1 NNNNN ee | event info.
+const fn ev_scheme0(info: u8) -> u32 {
+    0x86_8000 | info as u32
+}
+
+fn frames_str(v: &[BusFrame]) -> String {
+    if v.is_empty() {
+        return "none".into();
+    }
+    v.iter()
+        .map(|f| format!("0x{:06X}", f.value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Env<'_> {
+    /// Ready for an event test: QCS configured and reachable, interface
+    /// monitor available. Leaves the device RESET and vacant, and returns the
+    /// monitor receiver. Err(out) = skip/fail result to report instead.
+    fn ev_setup(
+        &mut self,
+    ) -> Result<std::result::Result<crossbeam_channel::Receiver<crate::monitor::BusRecord>, Out>>
+    {
+        if self.o.qcs.trim().is_empty() {
+            return Ok(Err((
+                Status::Skip,
+                "Set the QCS SSH target to run the event tests.".into(),
+            )));
+        }
+        if self.qcs_ok == Some(false) {
+            return Ok(Err((
+                Status::Skip,
+                "QCS link not available (see EV-01).".into(),
+            )));
+        }
+        let Some(rx) = self.bus().records() else {
+            return Ok(Err((
+                Status::Skip,
+                "Needs the interface's bus monitor (not available on this bus).".into(),
+            )));
+        };
+        self.reset()?;
+        if let Err(e) = qcs_triggers(self.o, &['4', '2']) {
+            return Ok(Err((Status::Fail, format!("QCS: {e}"))));
+        }
+        self.wait(400)?;
+        drain(&rx);
+        Ok(Ok(rx))
+    }
+    /// Send occupancy triggers and collect the device's frames for `ms`.
+    fn ev_trigger(
+        &self,
+        rx: &crossbeam_channel::Receiver<crate::monitor::BusRecord>,
+        keys: &[char],
+        ms: u64,
+    ) -> std::result::Result<Vec<BusFrame>, String> {
+        drain(rx);
+        qcs_triggers(self.o, keys)?;
+        Ok(collect_frames(rx, ms))
+    }
+}
 
 impl Env<'_> {
     fn bus(&self) -> &dyn DaliBus {
@@ -496,6 +1205,18 @@ pub fn catalog() -> Vec<CatalogEntry> {
 
 /// Run the whole suite against the device at `opts.address`.
 pub fn run(ctx: &Ctx, opts: &Options, emit: &dyn Fn(&TestResult)) -> Result<Report> {
+    run_with_prompt(ctx, opts, emit, &|_| false)
+}
+
+/// As [`run`], with `prompt` to ask the operator for manual steps (the
+/// power-cycle test). `prompt` blocks until the operator answers and returns
+/// false to skip.
+pub fn run_with_prompt(
+    ctx: &Ctx,
+    opts: &Options,
+    emit: &dyn Fn(&TestResult),
+    prompt: &dyn Fn(&str) -> bool,
+) -> Result<Report> {
     if opts.address != 0xFD && opts.address > 63 {
         return Err(DongleError::Other(
             "address must be 0-63, or 0xFD for an unaddressed device".into(),
@@ -524,6 +1245,9 @@ pub fn run(ctx: &Ctx, opts: &Options, emit: &dyn Fn(&TestResult)) -> Result<Repo
         scope,
         scope_err,
         captures: vec![],
+        prompt,
+        qcs_ok: None,
+        pc: None,
     };
     let mut r = Runner {
         env: Some(env),
@@ -760,6 +1484,8 @@ const G_RND: &str = "Randomisation";
 const G_303: &str = "303 occupancy instance";
 const G_SC: &str = "Oscilloscope (Siglent)";
 const G_MAN: &str = "Bench checklist (not testable here)";
+const G_EV: &str = "Events (via QCS test_link)";
+const G_PC: &str = "Power cycle (manual, last)";
 
 fn hx(v: Option<u8>) -> String {
     v.map_or("no answer".into(), |x| format!("0x{x:02X}"))
@@ -2499,6 +3225,7 @@ fn suite(r: &mut Runner) {
         }
     });
 
+    ev_suite(r);
     scope_suite(r);
 
     // ------------------------------------------------- Bench checklist
@@ -2565,4 +3292,91 @@ fn suite(r: &mut Runner) {
         "The USB interface cannot generate a 63-bit frame; use ProbitLab2.",
     );
     r.manual(m("MN-12", G_MAN, "Product data: unique GTIN, hardware/firmware version, datasheet and DiiA submission form", "DiiA product submission guide"), "Process item, not a bus test.");
+
+    // Last: needs the operator to unplug and replug the device.
+    power_cycle_suite(r);
+}
+
+#[cfg(all(test, unix))]
+mod qcs_tests {
+    use super::*;
+
+    /// A stand-in `ssh` on PATH that prints test_link-style output for each key.
+    fn fake_ssh() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("daliscope-fake-ssh-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("ssh");
+            // The last argument is the remote command: printf '<keys>' | test_link.
+            std::fs::write(
+                &f,
+                r#"#!/bin/sh
+for a; do last="$a"; done
+case "$last" in
+*systemctl*) echo inactive ;;
+*9*) echo '   ACK  OCCUPANCY (seq 1) after 3 ms, 1 attempt(s)'; echo '   FAIL VACANCY' ;;
+*) n=$(printf '%s' "$last" | grep -o '\\n' | wc -l)
+   i=0; while [ $i -lt $n ]; do echo '   ACK  T (seq 1) after 3 ms, 1 attempt(s)'; i=$((i+1)); done ;;
+esac
+"#,
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+            // Test-only, set once before any ssh is spawned.
+            std::env::set_var("PATH", path);
+        });
+    }
+
+    fn opts() -> Options {
+        Options {
+            qcs: "root@qcs".into(),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn counts_acks() {
+        fake_ssh();
+        assert_eq!(qcs_triggers(&opts(), &['1', '2']), Ok(2));
+        assert_eq!(
+            qcs_shell("root@qcs", "systemctl is-active emsensord")
+                .unwrap()
+                .trim(),
+            "inactive"
+        );
+    }
+
+    #[test]
+    fn fail_line_is_an_error() {
+        fake_ssh();
+        assert!(qcs_triggers(&opts(), &['9']).is_err());
+    }
+
+    #[test]
+    fn parses_device_frames_only() {
+        let mk = |dir, bits, raw: &str| crate::monitor::BusRecord {
+            seq: 0,
+            host_ms: 10.0,
+            bus_us: Some(5_000),
+            delta_ms: None,
+            dir,
+            bits,
+            raw: raw.into(),
+            family: String::new(),
+            target: String::new(),
+            command: String::new(),
+            detail: String::new(),
+            error: false,
+            frame_id: None,
+            iface: String::new(),
+        };
+        let f = bus_frame(&mk(crate::monitor::Dir::Rx, 24, "86 80 02")).unwrap();
+        assert_eq!(f.value, 0x868002);
+        assert_eq!(f.t_ms, 5.0);
+        assert!(bus_frame(&mk(crate::monitor::Dir::Tx, 24, "86 80 02")).is_none());
+        assert!(bus_frame(&mk(crate::monitor::Dir::Rx, 16, "FF 00")).is_none());
+    }
 }
