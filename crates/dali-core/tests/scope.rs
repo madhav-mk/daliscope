@@ -95,6 +95,20 @@ fn decodes_asymmetric_halves() {
     }
 }
 
+/// 101 times edges at 8.0 V; tLOW / tHIGH are reported separately.
+#[test]
+fn reports_low_and_high_halves_at_8v() {
+    let a = one_with(416.7, 12.0, 14.0, 0x04);
+    assert!((a.timing_level - 8.0).abs() < 1e-3, "{}", a.timing_level);
+    let f = &a.frames[1];
+    assert!(
+        f.low_us.0 > 420.0 && f.high_us.1 < 413.0,
+        "low {:?} high {:?}",
+        f.low_us,
+        f.high_us
+    );
+}
+
 #[test]
 fn flat_line_is_reported() {
     let w = synth(&Synth {

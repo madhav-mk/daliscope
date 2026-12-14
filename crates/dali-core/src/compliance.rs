@@ -880,7 +880,7 @@ fn scope_suite(r: &mut Runner) {
             }
         },
     );
-    r.t(m("SC-04", G_SC, "DUT answer timing: half-bit 400–433.3 µs, double 800–866.7 µs", "101 §8 transmit timing (multi-master)"), |e| {
+    r.t(m("SC-04", G_SC, "DUT answer timing: half-bit 400–433.3 µs, double 800–866.7 µs", "101 8.3.1 Table 21 (input device backward frames, timed at 8.0 V)"), |e| {
         if e.captures.is_empty() {
             return no_capture();
         }
@@ -899,8 +899,18 @@ fn scope_suite(r: &mut Runner) {
                 bad.push(format!("double {:.1}–{:.1} µs (limit 800–866.7)", l.0, l.1));
             }
         }
-        let text = format!("half-bit {:.1}–{:.1} µs{}; {} frame(s)", short.0, short.1, long.map_or(String::new(), |l| format!(", double {:.1}–{:.1} µs", l.0, l.1)), ans.len());
-        verdict(bad.is_empty(), text, bad.join("; "))
+        let lo = mm(ans.iter().filter(|f| f.low_us.1 > 0.0).flat_map(|f| [f.low_us.0, f.low_us.1]));
+        let hi = mm(ans.iter().filter(|f| f.high_us.1 > 0.0).flat_map(|f| [f.high_us.0, f.high_us.1]));
+        let lvl = e.captures.iter().find(|c| c.answer.is_some()).map_or(0.0, |c| c.a.timing_level);
+        let split = format!(
+            "tLOW {}, tHIGH {} (timed at {:.1} V)",
+            lo.map_or("–".into(), |x| format!("{:.1}–{:.1} µs", x.0, x.1)),
+            hi.map_or("–".into(), |x| format!("{:.1}–{:.1} µs", x.0, x.1)),
+            lvl
+        );
+        let text = format!("half-bit {:.1}–{:.1} µs{}; {split}; {} frame(s)", short.0, short.1, long.map_or(String::new(), |l| format!(", double {:.1}–{:.1} µs", l.0, l.1)), ans.len());
+        bad.push(split);
+        verdict(bad.len() == 1, text, bad.join("; "))
     });
     r.t(m("SC-05", G_SC, "DUT rise and fall times (10–90 %) 3–25 µs", "101 §8 slopes (indicative)"), |e| {
         if e.captures.is_empty() {

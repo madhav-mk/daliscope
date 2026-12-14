@@ -322,6 +322,10 @@ pub struct FrameInfo {
     pub long_us: (f64, f64),
     pub n_short: usize,
     pub n_long: usize,
+    /// Min/max half-bit intervals split by level: low phases (after a
+    /// falling edge) and high phases (after a rising edge), in µs.
+    pub low_us: (f64, f64),
+    pub high_us: (f64, f64),
     /// 10–90 % transition times (µs).
     pub rise_us: Vec<f64>,
     pub fall_us: Vec<f64>,
@@ -332,6 +336,9 @@ pub struct Analysis {
     pub high: f32,
     pub low: f32,
     pub peak: f32,
+    /// Voltage at which edges are timed: 8.0 V per IEC 62386-101 8.1.1 and
+    /// 8.3.1 when the bus swings across it, otherwise the 50 % level.
+    pub timing_level: f32,
     pub frames: Vec<FrameInfo>,
 }
 
@@ -363,6 +370,12 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
     let peak = w.v.iter().copied().fold(f32::MIN, f32::max);
     let d = high - low;
     let (l10, l50, l90) = (low + 0.1 * d, low + 0.5 * d, low + 0.9 * d);
+    // 101: "the timing is measured at a level of 8,0 V".
+    let tl = if low + 0.5 < 8.0 && high - 0.5 > 8.0 {
+        8.0
+    } else {
+        l50
+    };
     let (hy_lo, hy_hi) = (low + 0.4 * d, low + 0.6 * d);
     let span = ((300e-6 / w.dt) as usize).max(4);
 
@@ -382,7 +395,7 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
                 b += 1;
             }
             let mut m = a;
-            while m < b && w.v[m] > l50 {
+            while m < b && w.v[m] > tl {
                 m += 1;
             }
             edges.push((w.t0 + m as f64 * w.dt, false, (b - a) as f64 * w.dt));
@@ -398,7 +411,7 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
                 b += 1;
             }
             let mut m = a;
-            while m < b && w.v[m] < l50 {
+            while m < b && w.v[m] < tl {
                 m += 1;
             }
             edges.push((w.t0 + m as f64 * w.dt, true, (b - a) as f64 * w.dt));
@@ -431,6 +444,20 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
                 v.iter().cloned().fold(0.0, f64::max) * 1e6,
             )
         };
+        // Short intervals by phase: after a falling edge the bus is low.
+        let phase = |low_phase: bool| -> (f64, f64) {
+            let v: Vec<f64> = g
+                .windows(2)
+                .filter(|p| p[0].1 != low_phase && p[1].0 - p[0].0 < 0.625e-3)
+                .map(|p| p[1].0 - p[0].0)
+                .collect();
+            if v.is_empty() {
+                (0.0, 0.0)
+            } else {
+                mm(&v)
+            }
+        };
+        let (low_us, high_us) = (phase(true), phase(false));
         let (short_us, long_us) = (
             mm(&shorts),
             if longs.is_empty() {
@@ -485,6 +512,8 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
             long_us,
             n_short: shorts.len(),
             n_long: longs.len(),
+            low_us,
+            high_us,
             rise_us: g.iter().filter(|e| e.1).map(|e| e.2 * 1e6).collect(),
             fall_us: g.iter().filter(|e| !e.1).map(|e| e.2 * 1e6).collect(),
         });
@@ -493,6 +522,7 @@ pub fn analyse(w: &Waveform) -> std::result::Result<Analysis, String> {
         high,
         low,
         peak,
+        timing_level: tl,
         frames,
     })
 }
