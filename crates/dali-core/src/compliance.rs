@@ -260,12 +260,17 @@ impl Env<'_> {
             ("operatingMode", 0x3E),
             ("groups 0-7", 0x41),
             ("groups 8-15", 0x42),
+            ("groups 16-23", 0x43),
+            ("groups 24-31", 0x44),
             ("quiescent", 0x40),
+            ("resetState", 0x48),
         ] {
             v.push((n, self.qdev(op)?));
         }
         for (n, op) in [
             ("instance groups", 0x88),
+            ("instance group 1", 0x89),
+            ("instance group 2", 0x8A),
             ("eventScheme", 0x8B),
             ("eventPriority", 0x84),
             ("eventFilter", 0x90),
@@ -2035,28 +2040,58 @@ fn suite(r: &mut Runner) {
         .iso()
         .slow(),
         |e| {
-            e.reset()?;
-            let mut base = e.fingerprint()?;
-            let mut bad = vec![];
-            'outer: for &(a, lo, hi) in RESERVED_SPECIAL {
+            // Send every frame of the sweep, then compare the state once.
+            // Only if something changed is the list bisected (each half
+            // replayed after a RESET) down to the frame responsible. DTRs
+            // start from unusual values so a reserved frame acting like a
+            // DTR write is unlikely to leave them unchanged.
+            let mut frames: Vec<u32> = vec![];
+            for &(a, lo, hi) in RESERVED_SPECIAL {
                 for b in (lo..=hi).step_by(17).chain([hi]) {
-                    e.stop_check()?;
                     for c in [OPCODE_BYTES[0], OPCODE_BYTES[4], OPCODE_BYTES[9]] {
-                        let v = (a as u32) << 16 | (b as u32) << 8 | c as u32;
-                        e.bus().send(24, v, true)?;
-                    }
-                    if b == hi || b.wrapping_sub(lo) % 51 == 0 {
-                        if let Some(d) = e.diff(&base)? {
-                            bad.push(format!("changed near 0x{a:02X}{b:02X}: {d}"));
-                            base = e.fingerprint()?;
-                            if bad.len() > 6 {
-                                break 'outer;
-                            }
-                        }
+                        frames.push((a as u32) << 16 | (b as u32) << 8 | c as u32);
                     }
                 }
             }
-            verdict(bad.is_empty(), "No state change", bad.join("; "))
+            fn prepare(e: &mut Env) -> Result<Vec<(&'static str, Option<u8>)>> {
+                e.reset()?;
+                e.dtr(0, 0x5A)?;
+                e.dtr(1, 0xA5)?;
+                e.dtr(2, 0x3C)?;
+                e.fingerprint()
+            }
+            fn changed(e: &mut Env, list: &[u32]) -> Result<Option<String>> {
+                let base = prepare(e)?;
+                for &v in list {
+                    e.stop_check()?;
+                    e.bus().send(24, v, true)?;
+                }
+                e.diff(&base)
+            }
+            let n = frames.len();
+            let Some(first) = changed(e, &frames)? else {
+                return pass(format!("{n} frames, no state change"));
+            };
+            let mut list = &frames[..];
+            let mut what = first;
+            while list.len() > 1 {
+                let (a, b) = list.split_at(list.len() / 2);
+                if let Some(d) = changed(e, a)? {
+                    list = a;
+                    what = d;
+                } else if let Some(d) = changed(e, b)? {
+                    list = b;
+                    what = d;
+                } else {
+                    let (x, y) = (list[0], list[list.len() - 1]);
+                    e.reset()?;
+                    return fail(format!(
+                        "state changed ({what}) only by a combination of frames 0x{x:06X}…0x{y:06X}"
+                    ));
+                }
+            }
+            e.reset()?;
+            fail(format!("0x{:06X} (sent twice) changed {what}", list[0]))
         },
     );
 
