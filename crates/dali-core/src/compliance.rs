@@ -1090,21 +1090,29 @@ impl Env<'_> {
     }
     /// 24-step binary search with COMPARE for the smallest randomAddress ≤ search.
     fn find_random(&self) -> Result<Option<u32>> {
+        Ok(self.find_random_steps()?.0)
+    }
+    /// Binary search with COMPARE; also returns every (search address,
+    /// COMPARE answered) step so a wrong result can be traced to its step.
+    fn find_random_steps(&self) -> Result<(Option<u32>, Vec<(u32, bool)>)> {
         self.search(0xFF_FFFF)?;
         if !self.sp_q(0x03, 0)? {
-            return Ok(None);
+            return Ok((None, vec![(0xFF_FFFF, false)]));
         }
+        let mut steps = vec![];
         let (mut lo, mut hi) = (0u32, 0xFF_FFFFu32);
         while lo < hi {
             let mid = (lo + hi) / 2;
             self.search(mid)?;
-            if self.sp_q(0x03, 0)? {
+            let yes = self.sp_q(0x03, 0)?;
+            steps.push((mid, yes));
+            if yes {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
-        Ok(Some(lo))
+        Ok((Some(lo), steps))
     }
     fn short_arg(&self) -> u8 {
         self.o.address & 0x3F
@@ -3111,17 +3119,42 @@ fn suite(r: &mut Runner) {
             e.sp(0x01, init, true)?;
             e.sp(0x02, 0, true)?;
             let rd = e.random_address()?;
-            let found = e.find_random()?;
+            let (found, steps) = e.find_random_steps()?;
+            if rd.is_some() && rd == found {
+                e.sp(0x00, 0, false)?;
+                return pass(format!("0x{:06X}", found.unwrap_or(0)));
+            }
+            let mut why = format!(
+                "QUERY RANDOM ADDRESS {:?}, search found {:?}",
+                rd.map(|x| format!("0x{x:06X}")),
+                found.map(|x| format!("0x{x:06X}"))
+            );
+            // COMPARE must answer YES exactly when randomAddress <= search
+            // address. Name the first step that broke that, then repeat it
+            // to see whether the miss was a one-off.
+            if let Some(r) = rd {
+                if let Some((i, &(mid, got))) = steps
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &(mid, got))| got != (r <= mid))
+                {
+                    let mut again = vec![];
+                    for _ in 0..3 {
+                        e.search(mid)?;
+                        again.push(if e.sp_q(0x03, 0)? { "YES" } else { "none" });
+                    }
+                    why += &format!(
+                        ". Step {} of {}: SEARCHADDR 0x{mid:06X}, COMPARE gave {} (expected {}). Repeated 3 times: {}",
+                        i + 1,
+                        steps.len(),
+                        if got { "YES" } else { "no answer" },
+                        if r <= mid { "YES" } else { "no answer" },
+                        again.join(", ")
+                    );
+                }
+            }
             e.sp(0x00, 0, false)?;
-            verdict(
-                rd.is_some() && rd == found,
-                format!("0x{:06X}", found.unwrap_or(0)),
-                format!(
-                    "QUERY RANDOM ADDRESS {:?}, search found {:?}",
-                    rd.map(|x| format!("0x{x:06X}")),
-                    found.map(|x| format!("0x{x:06X}"))
-                ),
-            )
+            fail(why)
         },
     );
     r.t(
