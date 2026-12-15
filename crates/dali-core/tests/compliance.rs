@@ -132,3 +132,54 @@ fn only_runs_the_selected_tests() {
         .filter(|r| r.id.starts_with("EV"))
         .all(|r| r.status == Status::Skip));
 }
+
+#[test]
+fn cancel_stops_the_run_promptly() {
+    // Cancel at several points of the run: after Cancel, no further test may
+    // start, and the run must end within a couple of seconds.
+    for at in [1u64, 5, 12, 25] {
+        let (d, _rx) = start(Sim::reference(Some(5), false));
+        let cancel = AtomicBool::new(false);
+        let ctx = Ctx {
+            bus: &d,
+            cancel: &cancel,
+            progress: &|_| {},
+        };
+        let opts = Options {
+            address: 5,
+            isolated_bus: true,
+            include_slow: true,
+            random_samples: 100,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let after = std::sync::Mutex::new(Vec::new());
+        let rep = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_secs(at));
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            compliance::run(&ctx, &opts, &|r| {
+                if t0.elapsed() > Duration::from_secs(at) + Duration::from_millis(1500) {
+                    after.lock().unwrap().push(r.id.clone());
+                }
+            })
+            .unwrap()
+        });
+        let took = t0.elapsed();
+        d.shutdown();
+        assert!(
+            rep.cancelled,
+            "cancel at {at} s: report not marked cancelled"
+        );
+        assert!(
+            took < Duration::from_secs(at + 3),
+            "cancel at {at} s: run ended at {took:?}"
+        );
+        let after = after.into_inner().unwrap();
+        assert!(
+            after.is_empty(),
+            "cancel at {at} s: results after cancel: {after:?}"
+        );
+    }
+}

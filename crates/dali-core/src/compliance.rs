@@ -20,7 +20,7 @@ use crate::dongle::{DongleError, Result};
 use crate::ops::{dev, Ctx, DaliBus, Progress};
 use crate::scope::{self, Analysis, Instrument};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -269,7 +269,7 @@ fn ev_suite(r: &mut Runner) {
             e.qcs_ok = Some(false);
             return skip("Needs the interface's bus monitor (not available on this bus).");
         }
-        let svc = match qcs_shell(&e.o.qcs, "systemctl is-active emsensord") {
+        let svc = match qcs_shell(&e.o.qcs, "systemctl is-active emsensord", e.ctx.cancel) {
             Ok(t) => t.trim().to_string(),
             Err(err) => {
                 e.qcs_ok = Some(false);
@@ -280,7 +280,7 @@ fn ev_suite(r: &mut Runner) {
             e.qcs_ok = Some(false);
             return fail("emsensord is running and holds the serial port. Stop it first (systemctl stop emsensord).");
         }
-        match qcs_triggers(e.o, &['4', '2']) {
+        match qcs_triggers(e.o, &['4', '2'], e.ctx.cancel) {
             Ok(2) => {
                 e.qcs_ok = Some(true);
                 pass(format!("{} reachable, emsensord {svc}, test_link acknowledged 2 triggers", e.o.qcs))
@@ -740,7 +740,7 @@ fn power_cycle_suite(r: &mut Runner) {
 
 /// Run a shell command on the QCS over SSH (key auth only, never prompts).
 /// Gives up after 20 s so a stuck remote command can't hang the run.
-fn qcs_shell(target: &str, cmd: &str) -> std::result::Result<String, String> {
+fn qcs_shell(target: &str, cmd: &str, cancel: &AtomicBool) -> std::result::Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = std::process::Command::new("ssh")
@@ -776,6 +776,11 @@ fn qcs_shell(target: &str, cmd: &str) -> std::result::Result<String, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
+            Ok(None) if cancel.load(Ordering::Relaxed) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("cancelled".into());
+            }
             Ok(None) if t0.elapsed() > Duration::from_secs(20) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -801,7 +806,11 @@ fn qcs_shell(target: &str, cmd: &str) -> std::result::Result<String, String> {
 
 /// Feed `keys` (one test_link command per line) to test_link on the QCS and
 /// return how many triggers the MSPM0 acknowledged.
-fn qcs_triggers(o: &Options, keys: &[char]) -> std::result::Result<usize, String> {
+fn qcs_triggers(
+    o: &Options,
+    keys: &[char],
+    cancel: &AtomicBool,
+) -> std::result::Result<usize, String> {
     let input: String = keys.iter().map(|k| format!("{k}\\n")).collect();
     // test_link quits at end of input without waiting for the ACKs, so keep
     // its input open long enough for them (each arrives within about a
@@ -811,7 +820,7 @@ fn qcs_triggers(o: &Options, keys: &[char]) -> std::result::Result<usize, String
         "(printf '{input}'; sleep {hold}; printf 'q\\n') | {}",
         o.test_link
     );
-    let out = qcs_shell(&o.qcs, &cmd)?;
+    let out = qcs_shell(&o.qcs, &cmd, cancel)?;
     // test_link's "> " prompt can sit in front of an output line
     // (">    ACK  ..."), so strip it before looking at the line.
     let log: Vec<&str> = out
@@ -919,7 +928,7 @@ impl Env<'_> {
             )));
         };
         self.reset()?;
-        if let Err(e) = qcs_triggers(self.o, &['4', '2']) {
+        if let Err(e) = qcs_triggers(self.o, &['4', '2'], self.ctx.cancel) {
             return Ok(Err((Status::Fail, format!("QCS: {e}"))));
         }
         self.wait(400)?;
@@ -934,7 +943,7 @@ impl Env<'_> {
         ms: u64,
     ) -> std::result::Result<Vec<BusFrame>, String> {
         drain(rx);
-        qcs_triggers(self.o, keys)?;
+        qcs_triggers(self.o, keys, self.ctx.cancel)?;
         Ok(collect_frames(rx, ms))
     }
 }
@@ -1044,9 +1053,20 @@ impl Env<'_> {
     fn dtrs(&self) -> Result<[Option<u8>; 3]> {
         Ok([self.qdev(0x36)?, self.qdev(0x37)?, self.qdev(0x38)?])
     }
+    /// Sleep `ms`, stopping early (with the "cancelled" error) if the run is
+    /// cancelled.
     fn wait(&self, ms: u64) -> Result<()> {
-        sleep(Duration::from_millis(ms));
-        Ok(())
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if self.ctx.cancel.load(Ordering::Relaxed) {
+                return Err(DongleError::Other("cancelled".into()));
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            sleep(left.min(Duration::from_millis(50)));
+        }
     }
     /// RESET (twice) and wait for the device to finish (the standard allows 300 ms).
     fn reset(&self) -> Result<()> {
@@ -1157,10 +1177,20 @@ impl<'a> Runner<'a> {
     fn halted(&self) -> bool {
         self.env.as_ref().is_some_and(|e| e.cancelled)
     }
+    fn cancel_requested(&self) -> bool {
+        self.env
+            .as_ref()
+            .is_some_and(|e| e.ctx.cancel.load(Ordering::Relaxed))
+    }
     /// An automated test.
     fn t(&mut self, mt: Meta, body: impl FnOnce(&mut Env) -> Result<Out>) {
         self.record(mt, false);
         if self.env.is_none() || self.halted() || !self.opts.selects(mt.id) {
+            return;
+        }
+        // Cancel is checked before every test, not only inside long ones.
+        if self.cancel_requested() {
+            self.env.as_mut().unwrap().cancelled = true;
             return;
         }
         let skip = if mt.isolated && !self.opts.isolated_bus {
@@ -1179,6 +1209,12 @@ impl<'a> Runner<'a> {
         let t0 = Instant::now();
         let res = body(self.env.as_mut().unwrap());
         let ms = t0.elapsed().as_millis() as u64;
+        // A test cut short by Cancel gives no result (it may have stopped
+        // half-way, e.g. an SSH call killed).
+        if self.cancel_requested() {
+            self.env.as_mut().unwrap().cancelled = true;
+            return;
+        }
         match res {
             Ok((s, d)) => self.push(mt, s, d, ms),
             Err(DongleError::Other(e)) if e == "cancelled" => {
@@ -1198,7 +1234,11 @@ impl<'a> Runner<'a> {
     /// A checklist row that cannot be automated.
     fn manual(&mut self, mt: Meta, how: &'static str) {
         self.record(mt, true);
-        if self.env.is_some() && self.opts.selects(mt.id) {
+        if self.env.is_some()
+            && !self.halted()
+            && !self.cancel_requested()
+            && self.opts.selects(mt.id)
+        {
             self.push(mt, Status::Manual, how.to_string(), 0);
         }
     }
@@ -3385,11 +3425,18 @@ esac
     #[test]
     fn counts_acks() {
         fake_ssh();
-        assert_eq!(qcs_triggers(&opts(), &['1', '2']), Ok(2));
         assert_eq!(
-            qcs_shell("root@qcs", "systemctl is-active emsensord")
-                .unwrap()
-                .trim(),
+            qcs_triggers(&opts(), &['1', '2'], &AtomicBool::new(false)),
+            Ok(2)
+        );
+        assert_eq!(
+            qcs_shell(
+                "root@qcs",
+                "systemctl is-active emsensord",
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+            .trim(),
             "inactive"
         );
     }
@@ -3397,7 +3444,7 @@ esac
     #[test]
     fn fail_line_is_an_error() {
         fake_ssh();
-        assert!(qcs_triggers(&opts(), &['9']).is_err());
+        assert!(qcs_triggers(&opts(), &['9'], &AtomicBool::new(false)).is_err());
     }
 
     #[test]
