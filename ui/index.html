@@ -159,6 +159,9 @@
           <label class="cmp-field" title="SSH target of the QCS (key login, no password). Triggers occupancy through test_link for the event tests. Stop emsensord first. Empty = event tests skipped.">QCS
             <input type="text" id="cmp-qcs" placeholder="root@192.168.107.121  (optional)" spellcheck="false" />
           </label>
+          <label class="cmp-field" title="Run only these tests: ID prefixes, comma-separated, e.g. EV or EV-03, PC. Empty runs everything.">Only
+            <input type="text" id="cmp-only" placeholder="all  (e.g. EV)" spellcheck="false" size="10" />
+          </label>
           <label class="check" title="Last test: asks you to unplug and replug the device, then checks the power notification and that settings were kept"><input type="checkbox" id="cmp-power" /> Power-cycle test</label>
         </div>
         <div class="cmp-actions">

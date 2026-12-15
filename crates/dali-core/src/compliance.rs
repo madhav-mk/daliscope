@@ -88,6 +88,28 @@ pub struct Options {
     /// Run the power-cycle test at the end (prompts to unplug and replug the
     /// device).
     pub power_cycle: bool,
+    /// Run only these tests: comma-separated ID prefixes such as "EV" or
+    /// "EV-03, PC" (case ignored). Empty = the whole suite.
+    pub only: String,
+}
+
+impl Options {
+    /// Whether test `id` is part of this run (see [`Options::only`]).
+    pub fn selects(&self, id: &str) -> bool {
+        let mut any = false;
+        for p in self
+            .only
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            any = true;
+            if id.to_ascii_uppercase().starts_with(&p.to_ascii_uppercase()) {
+                return true;
+            }
+        }
+        !any
+    }
 }
 
 impl Default for Options {
@@ -102,6 +124,7 @@ impl Default for Options {
             qcs: String::new(),
             test_link: "./qcs-bench/test_link".into(),
             power_cycle: false,
+            only: String::new(),
         }
     }
 }
@@ -1137,7 +1160,7 @@ impl<'a> Runner<'a> {
     /// An automated test.
     fn t(&mut self, mt: Meta, body: impl FnOnce(&mut Env) -> Result<Out>) {
         self.record(mt, false);
-        if self.env.is_none() || self.halted() {
+        if self.env.is_none() || self.halted() || !self.opts.selects(mt.id) {
             return;
         }
         let skip = if mt.isolated && !self.opts.isolated_bus {
@@ -1175,7 +1198,7 @@ impl<'a> Runner<'a> {
     /// A checklist row that cannot be automated.
     fn manual(&mut self, mt: Meta, how: &'static str) {
         self.record(mt, true);
-        if self.env.is_some() {
+        if self.env.is_some() && self.opts.selects(mt.id) {
             self.push(mt, Status::Manual, how.to_string(), 0);
         }
     }
@@ -1238,7 +1261,13 @@ pub fn run_with_prompt(
             "Testing an unaddressed device (broadcast) needs 'Isolated bus'".into(),
         ));
     }
-    let total = catalog().len();
+    let total = catalog().iter().filter(|c| opts.selects(&c.id)).count();
+    if total == 0 {
+        return Err(DongleError::Other(format!(
+            "'Only' matches no test: {}",
+            opts.only.trim()
+        )));
+    }
     let (scope, scope_err) = if opts.scope.trim().is_empty() {
         (None, None)
     } else {
@@ -3369,6 +3398,15 @@ esac
     fn fail_line_is_an_error() {
         fake_ssh();
         assert!(qcs_triggers(&opts(), &['9']).is_err());
+    }
+
+    #[test]
+    fn only_selects_by_prefix() {
+        let mut o = Options::default();
+        assert!(o.selects("RS-04"));
+        o.only = "ev, pc-0".into();
+        assert!(o.selects("EV-01") && o.selects("PC-03"));
+        assert!(!o.selects("RS-04") && !o.selects("SC-01"));
     }
 
     #[test]

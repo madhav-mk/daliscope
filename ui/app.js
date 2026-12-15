@@ -1370,6 +1370,7 @@ function cmpOptions() {
     qcs: $('#cmp-qcs').value.trim(),
     test_link: './qcs-bench/test_link',
     power_cycle: $('#cmp-power').checked,
+    only: $('#cmp-only').value.trim(),
   };
 }
 

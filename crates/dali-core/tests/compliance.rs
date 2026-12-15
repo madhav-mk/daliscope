@@ -100,3 +100,35 @@ fn legacy_sensor_fails_known_gaps() {
     assert_eq!(st("RS-03"), Some(Status::Fail), "no QUERY RESET STATE");
     assert!(rep.summary.fail >= 4);
 }
+
+#[test]
+fn only_runs_the_selected_tests() {
+    let rep = run(
+        Sim::reference(Some(5), false),
+        Options {
+            address: 5,
+            isolated_bus: true,
+            only: "rs-0, EV".into(),
+            ..Default::default()
+        },
+    );
+    assert!(!rep.results.is_empty());
+    assert!(
+        rep.results
+            .iter()
+            .all(|r| r.id.starts_with("RS-0") || r.id.starts_with("EV")),
+        "{:?}",
+        rep.results.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    // No QCS target set: the event tests skip, the RS tests pass.
+    assert!(rep
+        .results
+        .iter()
+        .filter(|r| r.id.starts_with("RS-0"))
+        .all(|r| r.status == Status::Pass));
+    assert!(rep
+        .results
+        .iter()
+        .filter(|r| r.id.starts_with("EV"))
+        .all(|r| r.status == Status::Skip));
+}
