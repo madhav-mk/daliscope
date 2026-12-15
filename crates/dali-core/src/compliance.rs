@@ -789,16 +789,20 @@ fn qcs_triggers(o: &Options, keys: &[char]) -> std::result::Result<usize, String
         o.test_link
     );
     let out = qcs_shell(&o.qcs, &cmd)?;
-    let acks = out
+    // test_link's "> " prompt can sit in front of an output line
+    // (">    ACK  ..."), so strip it before looking at the line.
+    let log: Vec<&str> = out
         .lines()
-        .filter(|l| l.trim_start().starts_with("ACK"))
-        .count();
-    let fails = out
-        .lines()
-        .filter(|l| l.trim_start().starts_with("FAIL"))
-        .count();
+        .map(|l| l.trim().trim_start_matches('>').trim())
+        .filter(|l| l.starts_with("FAIL") || l.starts_with("ACK") || l.starts_with("->"))
+        .collect();
+    let acks = log.iter().filter(|l| l.starts_with("ACK")).count();
+    let fails = log.iter().filter(|l| l.starts_with("FAIL")).count();
     if fails > 0 {
-        return Err(format!("{fails} trigger(s) not acknowledged by the MSPM0"));
+        return Err(format!(
+            "{fails} trigger(s) not acknowledged by the MSPM0. test_link: {}",
+            log.join(" | ")
+        ));
     }
     if acks != keys.len() {
         let last = out.lines().last().unwrap_or("").trim().to_string();
@@ -3312,7 +3316,8 @@ mod qcs_tests {
     fn fake_ssh() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let dir = std::env::temp_dir().join(format!("daliscope-fake-ssh-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("daliscope-fake-ssh-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let f = dir.join("ssh");
             // The last argument is the remote command: printf '<keys>' | test_link.
@@ -3324,14 +3329,18 @@ case "$last" in
 *systemctl*) echo inactive ;;
 *"'9\\n'"*) echo '   ACK  OCCUPANCY (seq 1) after 3 ms, 1 attempt(s)'; echo '   FAIL VACANCY' ;;
 *) n=$(printf '%s' "$last" | grep -o '[0-9wx]\\n' | wc -l)
-   i=0; while [ $i -lt $n ]; do echo '   ACK  T (seq 1) after 3 ms, 1 attempt(s)'; i=$((i+1)); done ;;
+   i=0; while [ $i -lt $n ]; do echo '>    ACK  T (seq 1)'; i=$((i+1)); done ;;
 esac
 "#,
             )
             .unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
             // Test-only, set once before any ssh is spawned.
             std::env::set_var("PATH", path);
         });
